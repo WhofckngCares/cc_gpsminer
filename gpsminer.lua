@@ -358,17 +358,39 @@ function F.homeCells(h)
     { x = h.x + DX[left], z = h.z + DZ[left] }, { x = h.x + DX[right], z = h.z + DZ[right] } }
 end
 
+-- The part of chunk `key` inside outline o (as text, "" if none).
+function F.chunkPart(o, key)
+  local cx, cz = key:match("^(-?%d+),(-?%d+)$")
+  cx, cz = tonumber(cx), tonumber(cz)
+  local x1, x2 = math.max(o.x1, cx * CHUNK), math.min(o.x2, cx * CHUNK + CHUNK - 1)
+  local z1, z2 = math.max(o.z1, cz * CHUNK), math.min(o.z2, cz * CHUNK + CHUNK - 1)
+  if x1 > x2 or z1 > z2 then return "" end
+  return x1 .. ":" .. x2 .. ":" .. z1 .. ":" .. z2
+end
+
 -- An area edited in minerhub (bigger, or a new name) has a higher gv. The
--- newer outline is taken over, with the new chunks. Returns true if it was.
+-- newer outline is taken over, with the new chunks. If two hubs edited it at
+-- the same time (neither outline contains the other), both edits count: the
+-- area becomes the box around both, so no chunk ever leaves the area.
+-- Chunks whose part of the area changed are dug again. Returns true if
+-- anything was taken over.
 function F.adoptGeometry(ours, other)
   if (other.gv or 0) <= (ours.gv or 0) then return false end
   if type(other.x1) ~= "number" or type(other.z1) ~= "number" or type(other.x2) ~= "number" or type(other.z2) ~= "number" then return false end
+  local target, gv
+  if other.x1 <= ours.x1 and other.x2 >= ours.x2 and other.z1 <= ours.z1 and other.z2 >= ours.z2 then
+    target, gv = other, other.gv
+  else
+    target = { x1 = math.min(ours.x1, other.x1), x2 = math.max(ours.x2, other.x2),
+      z1 = math.min(ours.z1, other.z1), z2 = math.max(ours.z2, other.z2) }
+    gv = math.max(ours.gv or 0, other.gv) + 1
+  end
   -- never take an outline that would cover a home or its chests
   for _, h in pairs(ours.homes or {}) do
     for _, cell in ipairs(F.homeCells(h)) do
-      if F.inFootprint(other, cell.x, cell.z) then
-        if S and ours == S.area and F.badEdit ~= other.gv then
-          F.badEdit = other.gv
+      if F.inFootprint(target, cell.x, cell.z) then
+        if S and ours == S.area and F.badEdit ~= gv then
+          F.badEdit = gv
           print("The edited area would cover a home or its chests - not taken over!")
           F.setStatus("Area edit covers a home - edit it again", true)
         end
@@ -376,13 +398,24 @@ function F.adoptGeometry(ours, other)
       end
     end
   end
-  ours.gv, ours.name = other.gv, other.name or ours.name
-  ours.x1, ours.z1, ours.x2, ours.z2 = other.x1, other.z1, other.x2, other.z2
-  for key, rec in pairs(other.chunks or {}) do
-    if not ours.chunks[key] then
-      local copy = {}
-      for k, v in pairs(rec) do copy[k] = v end
-      ours.chunks[key] = copy
+  local old = { x1 = ours.x1, x2 = ours.x2, z1 = ours.z1, z2 = ours.z2 }
+  ours.gv, ours.name = gv, other.name or ours.name
+  ours.x1, ours.z1, ours.x2, ours.z2 = target.x1, target.z1, target.x2, target.z2
+  for cx = math.floor(target.x1 / CHUNK), math.floor(target.x2 / CHUNK) do
+    for cz = math.floor(target.z1 / CHUNK), math.floor(target.z2 / CHUNK) do
+      local key = cx .. "," .. cz
+      local mine, theirs = ours.chunks[key], other.chunks and other.chunks[key]
+      local basis = old
+      if not mine and theirs then
+        mine, basis = {}, other
+        for k, v in pairs(theirs) do mine[k] = v end
+        ours.chunks[key] = mine
+      end
+      if not mine then
+        ours.chunks[key] = { s = "free", v = 0, g = gv }
+      elseif F.chunkPart(target, key) ~= F.chunkPart(basis, key) then
+        ours.chunks[key] = { s = "free", v = (mine.v or 0) + 1, g = gv }
+      end
     end
   end
   if S and ours == S.area then

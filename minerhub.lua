@@ -31,11 +31,19 @@
                  also after a restart of the hub, and show where they stand.
     Buttons that change a lot have to be pressed twice.
 
+  SEVERAL HUBS, POCKET COMPUTER
+    Any number of hubs can run at the same time; each shows everything.
+    On a small screen (an advanced pocket computer with a wireless or ender
+    modem upgrade) the hub uses a compact layout: scroll the turtle list
+    with the mouse wheel, [down v]/[^ up] or Page Up/Down. If two hubs make
+    the same area bigger at the same moment, both changes are kept.
+
   UPDATES
     With minerupdate installed and set up (see minerupdate.lua), the hub
     checks GitHub every UPDATE_CHECK_MINUTES. A new version shows up as
     [Update vN]: press it twice and the hub updates itself, restarts, and
-    then updates the turtles and the chunkkeeper over the modem.
+    then updates the other hubs, the turtles and the chunkkeeper over the
+    modem.
 ]]
 
 local PROTOCOL      = "gpsminer"
@@ -82,13 +90,18 @@ local function c(colour, grey)
 end
 
 local turtles = {} -- id -> { msg, seen, request, action, alarmed, wasOffline }
-local updateInfo = { lastOffer = 0 } -- newest, checked, error, busy
+local updateInfo = { lastOffer = 0, lastHello = 0, failed = {} } -- newest, checked, error, busy
+local otherHubs = {} -- id -> { version, label, seen }: other minerhubs (they update each other)
 local areas   = {} -- area id -> area (same format as in gpsminer)
 local dirty   = false
 local keeperInfo -- last message of the chunkkeeper program
 local view    = { name = "main" } -- main / turtle / areas / area / join
 local buttons, focusKey = {}, nil
 local confirm = {} -- button key -> time until a second press counts
+-- Small screens (pocket computer: 26 wide) get a compact layout.
+local COMPACT_BELOW = 40
+local compact = false
+local mainScroll = 0 -- first turtle shown in the compact list
 
 ------------------------------------------------------------------ storage
 local function loadData()
@@ -138,17 +151,66 @@ local function newerChunk(a, b)
   return b.s == "claimed" and a.s ~= "claimed"
 end
 
+local DX = { [0] = 0, 1, 0, -1 }
+local DZ = { [0] = -1, 0, 1, 0 }
+
+local function inFootprint(o, x, z)
+  return x >= o.x1 and x <= o.x2 and z >= o.z1 and z <= o.z2
+end
+
+-- the home column and the chest cells around a home (as in gpsminer)
+local function homeCells(h)
+  local back, left, right = (h.facing + 2) % 4, (h.facing + 3) % 4, (h.facing + 1) % 4
+  return { { x = h.x, z = h.z }, { x = h.x + DX[back], z = h.z + DZ[back] },
+    { x = h.x + DX[left], z = h.z + DZ[left] }, { x = h.x + DX[right], z = h.z + DZ[right] } }
+end
+
+-- The part of chunk cx,cz inside outline o, as text ("" if none).
+local function chunkPart(o, cx, cz)
+  local x1, x2 = math.max(o.x1, cx * 16), math.min(o.x2, cx * 16 + 15)
+  local z1, z2 = math.max(o.z1, cz * 16), math.min(o.z2, cz * 16 + 15)
+  if x1 > x2 or z1 > z2 then return "" end
+  return x1 .. ":" .. x2 .. ":" .. z1 .. ":" .. z2
+end
+
 -- A newer outline (area edited, gv higher) is taken over with its new chunks.
+-- Edited at the same time by two hubs (neither outline contains the other):
+-- the box around both, so no chunk ever leaves the area. Chunks whose part
+-- changed are dug again. Same rules as in gpsminer.
 local function adoptGeometry(mine, other)
   if (other.gv or 0) <= (mine.gv or 0) then return false end
   if type(other.x1) ~= "number" or type(other.x2) ~= "number" or type(other.z1) ~= "number" or type(other.z2) ~= "number" then return false end
-  mine.gv, mine.name = other.gv, other.name or mine.name
-  mine.x1, mine.z1, mine.x2, mine.z2 = other.x1, other.z1, other.x2, other.z2
-  for key, rec in pairs(other.chunks or {}) do
-    if not mine.chunks[key] then
-      local copy = {}
-      for k, v in pairs(rec) do copy[k] = v end
-      mine.chunks[key] = copy
+  local target, gv
+  if other.x1 <= mine.x1 and other.x2 >= mine.x2 and other.z1 <= mine.z1 and other.z2 >= mine.z2 then
+    target, gv = other, other.gv
+  else
+    target = { x1 = math.min(mine.x1, other.x1), x2 = math.max(mine.x2, other.x2),
+      z1 = math.min(mine.z1, other.z1), z2 = math.max(mine.z2, other.z2) }
+    gv = math.max(mine.gv or 0, other.gv) + 1
+  end
+  for _, h in pairs(mine.homes or {}) do
+    for _, cell in ipairs(homeCells(h)) do
+      if inFootprint(target, cell.x, cell.z) then return false end
+    end
+  end
+  local old = { x1 = mine.x1, x2 = mine.x2, z1 = mine.z1, z2 = mine.z2 }
+  mine.gv, mine.name = gv, other.name or mine.name
+  mine.x1, mine.z1, mine.x2, mine.z2 = target.x1, target.z1, target.x2, target.z2
+  for cx = math.floor(target.x1 / 16), math.floor(target.x2 / 16) do
+    for cz = math.floor(target.z1 / 16), math.floor(target.z2 / 16) do
+      local key = cx .. "," .. cz
+      local rec, theirs = mine.chunks[key], other.chunks and other.chunks[key]
+      local basis = old
+      if not rec and theirs then
+        rec, basis = {}, other
+        for k, v in pairs(theirs) do rec[k] = v end
+        mine.chunks[key] = rec
+      end
+      if not rec then
+        mine.chunks[key] = { s = "free", v = 0, g = gv }
+      elseif chunkPart(target, cx, cz) ~= chunkPart(basis, cx, cz) then
+        mine.chunks[key] = { s = "free", v = (rec.v or 0) + 1, g = gv }
+      end
     end
   end
   return true
@@ -298,6 +360,17 @@ local function button(x, y, label, key, bg, run)
   return x + #label + 1
 end
 
+-- Buttons in a row that wraps at the screen edge. Returns the next free row.
+local function flow(x0, y, w, list)
+  local x = x0
+  for _, b in ipairs(list) do
+    local label = (confirm[b[2]] and os.epoch("utc") < confirm[b[2]]) and "[Sure? Again]" or b[1]
+    if x > x0 and x + #label - 1 > w then x, y = x0, y + 1 end
+    x = button(x, y, b[1], b[2], b[3], b[4])
+  end
+  return y + 1
+end
+
 -- Runs `run` only on the second press within 5 seconds.
 local function twice(key, run)
   return function()
@@ -416,12 +489,115 @@ local function drawCard(x, y, w, id, now)
   end)
 end
 
+-- Compact card (4 rows) for small screens.
+local CARD_HEIGHT_SMALL = 4
+local function drawCardSmall(x, y, w, id, now)
+  local entry = turtles[id]
+  local msg = entry.msg
+  local ago = (now - entry.seen) / 1000
+  local offline = isOffline(entry, now)
+  local function line(row, s, fg, bg) text(x, y + row, fit(s, w), fg, bg) end
+  local titleBg = c(colours.blue, colours.grey)
+  if msg.alert and not offline then titleBg = c(colours.red, colours.grey) end
+  local title = " " .. msg.label
+  if (msg.version or 0) ~= VERSION then title = title .. " v" .. tostring(msg.version or 0) end
+  local right = msg.chunks and ("%d/%d "):format(msg.chunksDone or 0, msg.chunks) or ""
+  line(0, spread(title, right .. "   ", w), colours.white, titleBg)
+  local xKey = "x" .. id
+  local confirming = confirm[xKey] and os.epoch("utc") < confirm[xKey]
+  button(x + w - (confirming and 13 or 3), y, "[x]", xKey, titleBg, twice(xKey, function()
+    turtles[id] = nil
+    dirty = true
+  end))
+  local statusText = msg.status
+  if offline then statusText = ("OFFLINE %s"):format(duration(ago * 1000)) end
+  if msg.proto ~= PROTO and not offline then statusText = "OTHER VERSION: " .. msg.status end
+  line(1, statusText, (msg.proto ~= PROTO and not offline) and c(colours.yellow, colours.white) or statusColour(msg, offline))
+  line(2, "")
+  line(3, "")
+  if msg.phase == "idle" then
+    line(2, "No job  Fuel " .. short(msg.fuel), c(colours.lightGrey, colours.lightGrey))
+    if not offline then
+      button(x, y + 3, "[Join area]", "join" .. id, c(colours.green, colours.grey), function() view = { name = "join", id = id } end)
+    end
+    return
+  end
+  if msg.phase == "done" or msg.phase == "left" then
+    line(2, "Area " .. (msg.areaName or "?"))
+    local where = "Position unknown"
+    if msg.x then
+      local dirs = { [0] = "N", "E", "S", "W" }
+      where = ("At %d %d %d %s"):format(msg.x, msg.y, msg.z, msg.facing and dirs[msg.facing] or "")
+    end
+    line(3, where, c(colours.lightBlue, colours.white))
+    return
+  end
+  local fuelLow = type(msg.fuel) == "number" and msg.fuel < 500
+  line(2, spread(("Fuel %s Inv %d"):format(short(msg.fuel), msg.slots or 0), ("L%d %s"):format(msg.layer or 0, short(msg.mined or 0)), w),
+    fuelLow and c(colours.red, colours.white) or colours.white)
+  if (entry.request and entry.request ~= msg.hold) or entry.action then
+    line(3, "Sending command ...", c(colours.yellow, colours.lightGrey))
+    return
+  end
+  local hold = msg.hold or "run"
+  local list = {}
+  if hold ~= "run" then list[#list + 1] = { "[Go on]", "run" .. id, c(colours.green, colours.grey), function() sendHold(id, "run") end } end
+  if hold == "run" then list[#list + 1] = { "[Pause]", "pause" .. id, c(colours.orange, colours.grey), function() sendHold(id, "pause") end } end
+  if hold ~= "home" then list[#list + 1] = { "[Home]", "home" .. id, c(colours.purple, colours.grey), function() sendHold(id, "home") end } end
+  list[#list + 1] = { "[More]", "more" .. id, c(colours.grey, colours.grey), function()
+    view = { name = "turtle", id = id, junk = msg.junk == true, chests = msg.chests or 1 }
+  end }
+  local bx = x
+  for _, b in ipairs(list) do bx = button(bx, y + 3, b[1], b[2], b[3], b[4]) end
+end
+
+local function drawMainSmall(w, h, now, ids, online)
+  text(1, 1, fit(" Hub", w), colours.white, c(colours.grey, colours.grey))
+  local bx = button(6, 1, "[Areas]", "areas", c(colours.blue, colours.grey), function() view = { name = "areas" } end)
+  bx = button(bx, 1, "[Kp]", "keeper", c(colours.blue, colours.grey), function() view = { name = "keeper" } end)
+  local newer = U and U.cachedManifest()
+  if newer and newer.version > VERSION then
+    button(bx, 1, ("[Upd v%d]"):format(newer.version), "update", c(colours.green, colours.grey), function() view = { name = "update" } end)
+  else
+    button(bx, 1, ("[v%d]"):format(VERSION), "update", c(colours.grey, colours.grey), function() view = { name = "update" } end)
+  end
+  local info = ("%d/%d online"):format(online, #ids)
+  if keeperInfo then
+    info = info .. (keeperOnline(now) and ("  Keeper %d/%d"):format(keeperInfo.loaded or 0, keeperInfo.max or 0) or "  Keeper OFFLINE")
+  end
+  text(1, 2, fit(info, w), (keeperInfo and not keeperOnline(now)) and c(colours.red, colours.white) or c(colours.lightGrey, colours.lightGrey))
+  if #ids == 0 then
+    text(1, 4, "Waiting for turtles ...")
+    text(1, 6, fit("Start 'gpsminer' on a", w), c(colours.lightGrey, colours.lightGrey))
+    text(1, 7, fit("turtle with a modem.", w), c(colours.lightGrey, colours.lightGrey))
+    return
+  end
+  local fits = math.max(1, math.floor((h - 3) / (CARD_HEIGHT_SMALL + 1)))
+  mainScroll = math.max(0, math.min(mainScroll, #ids - fits))
+  for i = 1, fits do
+    local id = ids[mainScroll + i]
+    if not id then break end
+    drawCardSmall(1, 3 + (i - 1) * (CARD_HEIGHT_SMALL + 1), w, id, now)
+  end
+  if #ids > fits then
+    local last = math.min(#ids, mainScroll + fits)
+    local x = 1
+    if mainScroll > 0 then x = button(x, h, "[^ up]", "scrollup", c(colours.grey, colours.grey), function() mainScroll = math.max(0, mainScroll - fits) end) end
+    text(x, h, ("%d-%d of %d"):format(mainScroll + 1, last, #ids), c(colours.lightGrey, colours.lightGrey))
+    if last < #ids then
+      local label = "[down v]"
+      button(w - #label + 1, h, label, "scrolldown", c(colours.grey, colours.grey), function() mainScroll = mainScroll + fits end)
+    end
+  end
+end
+
 local function drawMain(w, h, now)
   local ids = sortedTurtles()
   local online = 0
   for _, id in ipairs(ids) do
     if not isOffline(turtles[id], now) and turtles[id].msg.phase ~= "done" then online = online + 1 end
   end
+  if compact then return drawMainSmall(w, h, now, ids, online) end
   -- header: title, buttons, then keeper and turtle counts on the right
   text(1, 1, fit(" Miner Hub", w), colours.white, c(colours.grey, colours.grey))
   local bx = button(12, 1, "[Areas]", "areas", c(colours.blue, colours.grey), function() view = { name = "areas" } end)
@@ -475,18 +651,19 @@ local function drawTurtle(w, h, now)
   local msg = entry.msg
   header(w, msg.label .. " - settings", true)
   local y = 3
-  text(2, y, ("Area %s, chunk %s"):format(msg.areaName or "-", msg.chunk or "-"))
+  text(2, y, fit((compact and "%s, chunk %s" or "Area %s, chunk %s"):format(msg.areaName or "-", msg.chunk or "-"), w - 2))
   y = y + 1
   if msg.x then text(2, y, ("At %d %d %d"):format(msg.x, msg.y, msg.z)) y = y + 1 end
   if msg.home then text(2, y, ("Home %d %d %d"):format(msg.home.x, msg.home.y, msg.home.z)) y = y + 1 end
   y = y + 1
 
-  text(2, y, fit("Throw away junk", 17))
-  button(19, y, view.junk and "[ ON  ]" or "[ OFF ]", "junk", view.junk and c(colours.green, colours.lightGrey) or c(colours.grey, colours.grey),
+  local col = compact and 15 or 19
+  text(2, y, fit(compact and "Drop junk" or "Throw away junk", col - 2))
+  button(col, y, view.junk and "[ ON  ]" or "[ OFF ]", "junk", view.junk and c(colours.green, colours.lightGrey) or c(colours.grey, colours.grey),
     function() view.junk = not view.junk end)
   y = y + 1
-  text(2, y, fit("Storage chests", 17))
-  local bx = button(19, y, "[-]", "chests-", c(colours.grey, colours.grey), function() view.chests = math.max(1, view.chests - 1) end)
+  text(2, y, fit(compact and "Chests" or "Storage chests", col - 2))
+  local bx = button(col, y, "[-]", "chests-", c(colours.grey, colours.grey), function() view.chests = math.max(1, view.chests - 1) end)
   text(bx, y, ("%2d"):format(view.chests), view.chests ~= msg.chests and c(colours.yellow, colours.white) or colours.white)
   button(bx + 3, y, "[+]", "chests+", c(colours.grey, colours.grey), function() view.chests = math.min(MAX_CHESTS, view.chests + 1) end)
   y = y + 2
@@ -536,11 +713,19 @@ local function drawAreas(w, h, now)
     for _, e in pairs(turtles) do
       if e.msg.areaId == aid and not isOffline(e, now) then workers = workers + 1 end
     end
-    text(2, y, fit(("%s  %d/%d chunks, %d turtle(s)"):format(a.name, done, total, workers), w - 9))
     button(w - 6, y, "[Map]", "map" .. aid, c(colours.blue, colours.grey), function() view = { name = "area", id = aid } end)
-    text(2, y + 1, fit(("x %d..%d  z %d..%d  from y %d"):format(a.x1, a.x2, a.z1, a.z2, a.floor), w - 2),
-      c(colours.lightGrey, colours.lightGrey))
-    y = y + 3
+    if compact then
+      if y + 2 > h then break end
+      text(1, y, fit(a.name, w - 8))
+      text(1, y + 1, fit(("%d/%d chunks, %d turtle(s)"):format(done, total, workers), w), c(colours.lightGrey, colours.lightGrey))
+      text(1, y + 2, fit(("x %d..%d z %d..%d"):format(a.x1, a.x2, a.z1, a.z2), w), c(colours.lightGrey, colours.lightGrey))
+      y = y + 4
+    else
+      text(2, y, fit(("%s  %d/%d chunks, %d turtle(s)"):format(a.name, done, total, workers), w - 9))
+      text(2, y + 1, fit(("x %d..%d  z %d..%d  from y %d"):format(a.x1, a.x2, a.z1, a.z2, a.floor), w - 2),
+        c(colours.lightGrey, colours.lightGrey))
+      y = y + 3
+    end
   end
 end
 
@@ -551,7 +736,7 @@ local function drawArea(w, h, now)
   local a = areas[view.id]
   if not a then view = { name = "areas" } return drawAreas(w, h, now) end
   local total, done = countChunks(a)
-  header(w, ("%s  %d/%d chunks done"):format(a.name, done, total), true)
+  header(w, (compact and "%s %d/%d" or "%s  %d/%d chunks done"):format(fit(a.name, compact and 12 or 40), done, total), true)
 
   -- one letter per turtle that owns a chunk here
   local owners, letters = {}, {}
@@ -565,7 +750,7 @@ local function drawArea(w, h, now)
   local cz1, cz2 = math.floor(a.z1 / 16), math.floor(a.z2 / 16)
   local nx, nz = cx2 - cx1 + 1, cz2 - cz1 + 1
   local cell = (nx * 3 <= w - 2) and 3 or ((nx * 2 <= w - 2) and 2 or 1)
-  local maxRows = h - 8
+  local maxRows = h - (compact and 10 or 8)
   local loading = ""
   if keeperInfo and keeperOnline(now) then
     loading = " Loaded: only what turtles need."
@@ -573,7 +758,8 @@ local function drawArea(w, h, now)
       if id == view.id then loading = " Loaded: whole area." end
     end
   end
-  text(2, 2, fit("North is up. " .. (cell == 1 and "" or "## done  .. free.") .. loading, w - 2), c(colours.lightGrey, colours.lightGrey))
+  if compact then loading = loading:gsub(" Loaded: only what turtles need%.", " Loaded: needed"):gsub(" Loaded: whole area%.", " Loaded: all") end
+  text(2, 2, fit((compact and "N up " or "North is up. ") .. (cell == 1 and "" or (compact and "##done ..free" or "## done  .. free.")) .. loading, w - 2), c(colours.lightGrey, colours.lightGrey))
   for row = 0, math.min(nz, maxRows) - 1 do
     for col = 0, nx - 1 do
       if 2 + col * cell + cell - 1 <= w then
@@ -594,10 +780,10 @@ local function drawArea(w, h, now)
       end
     end
   end
-  if nz > maxRows then text(2, 3 + maxRows, "(map cut off - bigger monitor needed)", c(colours.yellow, colours.white)) end
+  if nz > maxRows then text(2, 3 + maxRows, fit("(map cut off - bigger screen needed)", w - 2), c(colours.yellow, colours.white)) end
 
   -- legend
-  local y = 4 + math.min(nz, maxRows)
+  local y = 4 + math.min(nz, maxRows) - (compact and 1 or 0)
   local lx = 2
   for _, o in ipairs(owners) do
     local entry = turtles[o]
@@ -607,29 +793,32 @@ local function drawArea(w, h, now)
     text(lx, y, label)
     lx = lx + #label + 2
   end
-  y = y + 2
+  y = y + (compact and 1 or 2)
 
   local members = {}
   for id, e in pairs(turtles) do if e.msg.areaId == view.id then members[#members + 1] = id end end
-  local bx = 2
-  bx = button(bx, y, "[Pause all]", "pauseall", c(colours.orange, colours.grey), function()
-    for _, id in ipairs(members) do sendHold(id, "pause") end
-  end)
-  bx = button(bx, y, "[Home all]", "homeall", c(colours.purple, colours.grey), function()
-    for _, id in ipairs(members) do sendHold(id, "home") end
-  end)
-  button(bx, y, "[Go on all]", "runall", c(colours.green, colours.grey), function()
-    for _, id in ipairs(members) do sendHold(id, "run") end
-  end)
-  y = y + 2
-  bx = button(2, y, "[Free chunks of offline turtles]", "release", c(colours.red, colours.grey), twice("release", function()
-    releaseOffline(a)
-  end))
-  button(bx, y, "[Edit area]", "edit", c(colours.blue, colours.grey), function()
-    view = { name = "edit", id = view.id, grow = { n = 0, e = 0, s = 0, w = 0 }, newName = a.name }
-  end)
-  if y + 2 <= h then
-    button(2, y + 2, "[Forget area]", "forget", c(colours.grey, colours.grey), twice("forget", function()
+  local gap = compact and 0 or 1
+  y = flow(compact and 1 or 2, y, w, {
+    { "[Pause all]", "pauseall", c(colours.orange, colours.grey), function()
+      for _, id in ipairs(members) do sendHold(id, "pause") end
+    end },
+    { "[Home all]", "homeall", c(colours.purple, colours.grey), function()
+      for _, id in ipairs(members) do sendHold(id, "home") end
+    end },
+    { "[Go on all]", "runall", c(colours.green, colours.grey), function()
+      for _, id in ipairs(members) do sendHold(id, "run") end
+    end },
+  }) + gap
+  y = flow(compact and 1 or 2, y, w, {
+    { compact and "[Free offline chunks]" or "[Free chunks of offline turtles]", "release", c(colours.red, colours.grey), twice("release", function()
+      releaseOffline(a)
+    end) },
+    { "[Edit area]", "edit", c(colours.blue, colours.grey), function()
+      view = { name = "edit", id = view.id, grow = { n = 0, e = 0, s = 0, w = 0 }, newName = a.name, side = 1 }
+    end },
+  }) + gap
+  if y <= h then
+    button(compact and 1 or 2, y, "[Forget area]", "forget", c(colours.grey, colours.grey), twice("forget", function()
       areas[view.id] = nil
       dirty = true
       view = { name = "areas" }
@@ -653,7 +842,7 @@ local function drawJunk(w, h, now)
     for _, n in ipairs(list) do if n == name then return true end end
     return false
   end
-  text(2, 2, ("Junk dropping is %s (change it under [More])."):format(msg.junk and "ON" or "OFF"),
+  text(2, 2, fit(("Junk dropping is %s (change it under [More])."):format(msg.junk and "ON" or "OFF"), w - 2),
     c(colours.lightGrey, colours.lightGrey))
 
   -- the list, in columns, with a remove button per item
@@ -682,7 +871,7 @@ local function drawJunk(w, h, now)
   end
 
   -- items the turtle carries that are not on the list
-  text(2, y, "Add an item the turtle carries:")
+  text(2, y, compact and "Add a carried item:" or "Add an item the turtle carries:")
   y = y + 1
   local x = 2
   for _, name in ipairs(msg.items or {}) do
@@ -696,7 +885,7 @@ local function drawJunk(w, h, now)
       end)
     end
   end
-  button(2, h - 1, "[Copy this list to all turtles of the area]", "jcopy", c(colours.blue, colours.grey), twice("jcopy", function()
+  button(2, h - 1, compact and "[Copy to whole area]" or "[Copy this list to all turtles of the area]", "jcopy", c(colours.blue, colours.grey), twice("jcopy", function()
     for otherId, other in pairs(turtles) do
       if other.msg.areaId and other.msg.areaId == msg.areaId then
         sendAction(otherId, "set", { values = { junkList = list } })
@@ -715,19 +904,19 @@ local function drawKeeper(w, h, now)
   local k = keeperInfo
   if not k then
     text(2, 3, "No chunk keeper found.")
-    text(2, 5, "Run 'chunkkeeper' on a command computer with a", c(colours.lightGrey, colours.lightGrey))
-    text(2, 6, "wireless/ender modem to keep the areas loaded.", c(colours.lightGrey, colours.lightGrey))
+    text(2, 5, fit("Run 'chunkkeeper' on a command computer with a", w - 2), c(colours.lightGrey, colours.lightGrey))
+    text(2, 6, fit("wireless/ender modem to keep the areas loaded.", w - 2), c(colours.lightGrey, colours.lightGrey))
     return
   end
   local ago = math.floor((now - k.seen) / 1000)
   if keeperOnline(now) then
-    text(2, 3, ("Online (last message %ds ago)"):format(ago), c(colours.lime, colours.white))
+    text(2, 3, fit(("Online (last message %ds ago)"):format(ago), w - 2), c(colours.lime, colours.white))
   else
-    text(2, 3, ("OFFLINE - no message for %s"):format(duration(now - k.seen)), c(colours.red, colours.white))
-    text(2, 4, "Turtles wait at chunk borders until it is back.", c(colours.lightGrey, colours.lightGrey))
+    text(2, 3, fit(("OFFLINE - no message for %s"):format(duration(now - k.seen)), w - 2), c(colours.red, colours.white))
+    text(2, 4, fit("Turtles wait at chunk borders until it is back.", w - 2), c(colours.lightGrey, colours.lightGrey))
   end
   local loaded, max = k.loaded or 0, k.max or 0
-  text(2, 5, ("Loaded chunks: %d of %d (soft limit)"):format(loaded, max))
+  text(2, 5, fit(("Loaded chunks: %d of %d (soft limit)"):format(loaded, max), w - 2))
   bar(2, 6, w - 2, max > 0 and math.min(1, loaded / max) or 0)
 
   -- areas loaded whole
@@ -776,15 +965,21 @@ local function drawJoin(w, h, now)
   local entry = turtles[view.id]
   if not entry then view = { name = "main" } return drawMain(w, h, now) end
   header(w, "Join area: " .. entry.msg.label, true)
-  text(2, 3, "Which area should the turtle join?")
-  text(2, 4, "It must stand at the edge of that area,", c(colours.lightGrey, colours.lightGrey))
-  text(2, 5, "facing into it, with a chest behind it.", c(colours.lightGrey, colours.lightGrey))
+  if compact then
+    text(1, 3, "Which area to join?")
+    text(1, 4, "Turtle at its edge, facing", c(colours.lightGrey, colours.lightGrey))
+    text(1, 5, "in, chest behind it.", c(colours.lightGrey, colours.lightGrey))
+  else
+    text(2, 3, "Which area should the turtle join?")
+    text(2, 4, "It must stand at the edge of that area,", c(colours.lightGrey, colours.lightGrey))
+    text(2, 5, "facing into it, with a chest behind it.", c(colours.lightGrey, colours.lightGrey))
+  end
   local y = 7
   for _, aid in ipairs(sortedAreas()) do
     local a = areas[aid]
     local total, done = countChunks(a)
     if done < total and y <= h then
-      button(2, y, ("[%s  %d/%d]"):format(a.name, done, total), "joinarea" .. aid, c(colours.green, colours.grey), function()
+      button(compact and 1 or 2, y, fit(("[%s  %d/%d]"):format(a.name, done, total), w - 1), "joinarea" .. aid, c(colours.green, colours.grey), function()
         sendAction(view.id, "join", { area = a, proto = PROTO })
         view = { name = "main" }
       end)
@@ -801,29 +996,11 @@ end
 -- outline gets a new version (gv): the turtles take it over. Chunks at the
 -- old edge that grow are dug again (from the floor up), so the new strip is
 -- mined too.
-local DX = { [0] = 0, 1, 0, -1 }
-local DZ = { [0] = -1, 0, 1, 0 }
 local SIDES = { { "n", "North" }, { "e", "East" }, { "s", "South" }, { "w", "West" } }
 local MAX_NAME = 20
 
-local function inFootprint(o, x, z)
-  return x >= o.x1 and x <= o.x2 and z >= o.z1 and z <= o.z2
-end
-
--- the home column and the chest cells around a home (as in gpsminer)
-local function homeCells(h)
-  local back, left, right = (h.facing + 2) % 4, (h.facing + 3) % 4, (h.facing + 1) % 4
-  return { { x = h.x, z = h.z }, { x = h.x + DX[back], z = h.z + DZ[back] },
-    { x = h.x + DX[left], z = h.z + DZ[left] }, { x = h.x + DX[right], z = h.z + DZ[right] } }
-end
-
 local function grownOutline(a, grow)
   return { x1 = a.x1 - grow.w, x2 = a.x2 + grow.e, z1 = a.z1 - grow.n, z2 = a.z2 + grow.s }
-end
-
-local function chunkPart(o, cx, cz)
-  return math.max(o.x1, cx * 16) .. ":" .. math.min(o.x2, cx * 16 + 15) .. ":"
-    .. math.max(o.z1, cz * 16) .. ":" .. math.min(o.z2, cz * 16 + 15)
 end
 
 -- Returns the problems (texts), the new outline, new chunk keys and the
@@ -869,7 +1046,8 @@ local function applyEdit(aid, grow, name)
   local problems, o, new, again = planEdit(aid, grow)
   if #problems > 0 then return false end
   local a = areas[aid]
-  local gv = (a.gv or 0) + 1
+  -- unique per hub: two hubs editing at the same time never get the same gv
+  local gv = (math.floor((a.gv or 0) / 65536) + 1) * 65536 + os.getComputerID() % 65536
   a.gv, a.name = gv, name
   a.x1, a.x2, a.z1, a.z2 = o.x1, o.x2, o.z1, o.z2
   for _, key in ipairs(new) do a.chunks[key] = { s = "free", v = 0, g = gv } end
@@ -879,63 +1057,105 @@ local function applyEdit(aid, grow, name)
   return true
 end
 
+-- Writes a text over several rows (word wrap). Returns the next free row.
+local function wrapText(x, y, s, w, fg, lastRow)
+  local width = w - x + 1
+  local line = ""
+  for word in s:gmatch("%S+") do
+    if line ~= "" and #line + 1 + #word > width then
+      if y > lastRow then return y end
+      text(x, y, fit(line, width), fg)
+      y, line = y + 1, word
+    else
+      line = line == "" and word or (line .. " " .. word)
+    end
+  end
+  if line ~= "" and y <= lastRow then text(x, y, fit(line, width), fg) y = y + 1 end
+  return y
+end
+
+-- One "make bigger" row for side k: [-16][-1] n [+1][+16], or "home side".
+local function growRow(x, y, k, grow)
+  local test = { n = grow.n, e = grow.e, s = grow.s, w = grow.w }
+  test[k] = test[k] + 1
+  local blocked = false
+  for _, p in ipairs((planEdit(view.id, test))) do
+    if p:find("^covers the home") then blocked = true end
+  end
+  local bx = button(x, y, "[-16]", "e-16" .. k, c(colours.grey, colours.grey), function() grow[k] = math.max(0, grow[k] - 16) end)
+  bx = button(bx, y, "[-1]", "e-1" .. k, c(colours.grey, colours.grey), function() grow[k] = math.max(0, grow[k] - 1) end)
+  text(bx, y, ("%4d"):format(grow[k]), grow[k] > 0 and c(colours.yellow, colours.white) or colours.white)
+  bx = bx + 5
+  if blocked and grow[k] == 0 then
+    text(bx, y, "home side", c(colours.lightGrey, colours.lightGrey))
+  else
+    bx = button(bx, y, "[+1]", "e+1" .. k, c(colours.grey, colours.grey), function() grow[k] = grow[k] + 1 end)
+    button(bx, y, "[+16]", "e+16" .. k, c(colours.grey, colours.grey), function() grow[k] = grow[k] + 16 end)
+  end
+end
+
 local function drawEdit(w, h, now)
   local a = areas[view.id]
   if not a then view = { name = "areas" } return end
   local grow = view.grow
-  header(w, "Edit area: " .. a.name, true)
+  view.side = view.side or 1
+  local x0 = compact and 1 or 2
+  header(w, (compact and "Edit: " or "Edit area: ") .. a.name, true)
   local total = countChunks(a)
-  text(2, 3, fit(("Now: x %d..%d  z %d..%d  (%d x %d blocks, %d chunks)"):format(a.x1, a.x2, a.z1, a.z2,
-    a.x2 - a.x1 + 1, a.z2 - a.z1 + 1, total), w - 2))
-  text(2, 4, "Name: " .. view.newName .. "_", c(colours.yellow, colours.white))
-  text(2, 5, "(type the name on the hub computer's keyboard)", c(colours.lightGrey, colours.lightGrey))
-  text(2, 7, "Make bigger (blocks) on the side:")
-  local y = 8
-  for _, side in ipairs(SIDES) do
-    local k, label = side[1], side[2]
-    text(2, y, fit(label, 7))
-    -- a side with a home (or its chests) cannot grow
-    local test = { n = grow.n, e = grow.e, s = grow.s, w = grow.w }
-    test[k] = test[k] + 1
-    local blocked = false
-    for _, p in ipairs((planEdit(view.id, test))) do
-      if p:find("^covers the home") then blocked = true end
-    end
-    local bx = button(10, y, "[-16]", "e-16" .. k, c(colours.grey, colours.grey), function() grow[k] = math.max(0, grow[k] - 16) end)
-    bx = button(bx, y, "[-1]", "e-1" .. k, c(colours.grey, colours.grey), function() grow[k] = math.max(0, grow[k] - 1) end)
-    text(bx, y, ("%4d"):format(grow[k]), grow[k] > 0 and c(colours.yellow, colours.white) or colours.white)
-    bx = bx + 5
-    if blocked and grow[k] == 0 then
-      text(bx, y, "home side", c(colours.lightGrey, colours.lightGrey))
-    else
-      bx = button(bx, y, "[+1]", "e+1" .. k, c(colours.grey, colours.grey), function() grow[k] = grow[k] + 1 end)
-      button(bx, y, "[+16]", "e+16" .. k, c(colours.grey, colours.grey), function() grow[k] = grow[k] + 16 end)
+  local y
+  if compact then
+    text(1, 3, fit(("Now x %d..%d z %d..%d"):format(a.x1, a.x2, a.z1, a.z2), w))
+    text(1, 4, fit(("%d x %d blocks, %d chunks"):format(a.x2 - a.x1 + 1, a.z2 - a.z1 + 1, total), w), c(colours.lightGrey, colours.lightGrey))
+    text(1, 5, fit("Name: " .. view.newName .. "_", w), c(colours.yellow, colours.white))
+    text(1, 6, "(type it on the keyboard)", c(colours.lightGrey, colours.lightGrey))
+    -- one side at a time
+    local side = SIDES[view.side]
+    local bx = button(1, 8, "[<]", "eprev", c(colours.grey, colours.grey), function() view.side = (view.side - 2) % 4 + 1 end)
+    text(bx, 8, ("%-5s bigger by"):format(side[2]))
+    button(w - 2, 8, "[>]", "enext", c(colours.grey, colours.grey), function() view.side = view.side % 4 + 1 end)
+    growRow(1, 9, side[1], grow)
+    text(1, 10, fit(("N+%d E+%d S+%d W+%d"):format(grow.n, grow.e, grow.s, grow.w), w), c(colours.lightGrey, colours.lightGrey))
+    y = 12
+  else
+    text(2, 3, fit(("Now: x %d..%d  z %d..%d  (%d x %d blocks, %d chunks)"):format(a.x1, a.x2, a.z1, a.z2,
+      a.x2 - a.x1 + 1, a.z2 - a.z1 + 1, total), w - 2))
+    text(2, 4, "Name: " .. view.newName .. "_", c(colours.yellow, colours.white))
+    text(2, 5, "(type the name on the hub computer's keyboard)", c(colours.lightGrey, colours.lightGrey))
+    text(2, 7, "Make bigger (blocks) on the side:")
+    y = 8
+    for _, side in ipairs(SIDES) do
+      text(2, y, fit(side[2], 7))
+      growRow(10, y, side[1], grow)
+      y = y + 1
     end
     y = y + 1
   end
-  y = y + 1
   local problems, o, new, again = planEdit(view.id, grow)
   local nameChanged = view.newName ~= a.name and view.newName ~= ""
   local grown = #new > 0 or #again > 0 or o.x1 ~= a.x1 or o.x2 ~= a.x2 or o.z1 ~= a.z1 or o.z2 ~= a.z2
   if grown then
-    text(2, y, fit(("New: x %d..%d  z %d..%d  (%d x %d blocks)"):format(o.x1, o.x2, o.z1, o.z2, o.x2 - o.x1 + 1, o.z2 - o.z1 + 1), w - 2))
-    text(2, y + 1, fit(("%d new chunk(s), %d edge chunk(s) to dig again"):format(#new, #again), w - 2),
-      c(colours.lightGrey, colours.lightGrey))
+    if compact then
+      text(1, y, fit(("New x %d..%d z %d..%d"):format(o.x1, o.x2, o.z1, o.z2), w))
+      text(1, y + 1, fit(("%d new, %d edge dug again"):format(#new, #again), w), c(colours.lightGrey, colours.lightGrey))
+    else
+      text(2, y, fit(("New: x %d..%d  z %d..%d  (%d x %d blocks)"):format(o.x1, o.x2, o.z1, o.z2, o.x2 - o.x1 + 1, o.z2 - o.z1 + 1), w - 2))
+      text(2, y + 1, fit(("%d new chunk(s), %d edge chunk(s) to dig again"):format(#new, #again), w - 2),
+        c(colours.lightGrey, colours.lightGrey))
+    end
   end
-  y = y + 3
+  y = y + (compact and 2 or 3)
   for _, p in ipairs(problems) do
-    if y > h - 3 then break end
-    text(2, y, fit("Not possible: " .. p, w - 2), c(colours.red, colours.white))
-    y = y + 1
+    y = wrapText(x0, y, "Not possible: " .. p, w, c(colours.red, colours.white), h - 3)
   end
   if (grown or nameChanged) and #problems == 0 then
-    button(2, h - 2, "[Apply changes]", "applyedit", c(colours.green, colours.grey), twice("applyedit", function()
+    button(x0, h - 2, "[Apply changes]", "applyedit", c(colours.green, colours.grey), twice("applyedit", function()
       if applyEdit(view.id, grow, view.newName ~= "" and view.newName or a.name) then
         view = { name = "area", id = view.id }
       end
     end))
   end
-  text(2, h, fit("Finished turtles: start gpsminer again, choose Join.", w - 2), c(colours.lightGrey, colours.lightGrey))
+  text(x0, h, fit(compact and "Finished turtles: rejoin" or "Finished turtles: start gpsminer again, choose Join.", w - x0),
+    c(colours.lightGrey, colours.lightGrey))
 end
 
 ------------------------------------------------------------------ updates
@@ -982,13 +1202,36 @@ local function offerUpdate(now)
     if not isOffline(e, now) and not isParked(e) and (e.msg.version or 0) < VERSION then needed = true end
   end
   if keeperInfo and keeperOnline(now) and (keeperInfo.version or 0) < VERSION then needed = true end
+  for _, hub in pairs(otherHubs) do
+    if (now - hub.seen) / 1000 < 3 * ROLLOUT_EVERY and hub.version < VERSION then needed = true end
+  end
   if needed then
     rednet.broadcast({ type = "update", version = VERSION }, UPDATE_PROTOCOL)
     updateInfo.lastOffer = now
   end
 end
 
+-- Tells the other hubs which version this hub has.
+local function helloHubs(now)
+  if now - updateInfo.lastHello < ROLLOUT_EVERY * 1000 then return end
+  updateInfo.lastHello = now
+  rednet.broadcast({ type = "hub", version = VERSION, label = os.getComputerLabel() or ("Hub #" .. os.getComputerID()) }, UPDATE_PROTOCOL)
+end
+
 local function onUpdateMessage(sender, msg)
+  if msg.type == "hub" and type(msg.version) == "number" then
+    local known = otherHubs[sender]
+    otherHubs[sender] = { version = msg.version, label = tostring(msg.label or ("Hub #" .. sender)), seen = os.epoch("utc") }
+    -- a hub that just started: tell it our version right away
+    if not known then updateInfo.lastHello = 0 end
+    return
+  end
+  if msg.type == "update" and type(msg.version) == "number" and msg.version > VERSION and U and not updateInfo.busy then
+    -- another hub has a newer version: take it from that hub
+    local failedAt = updateInfo.failed[msg.version]
+    if not failedAt or os.epoch("utc") - failedAt > 600000 then os.queueEvent("minerhub_hubupdate", sender, msg.version) end
+    return
+  end
   if msg.type ~= "get" or not U then return end
   local m = U.cachedManifest()
   local reply = { type = "file", file = msg.file, version = m and m.version }
@@ -1006,11 +1249,11 @@ local function onUpdateMessage(sender, msg)
 end
 
 local function drawUpdate(w, h, now)
-  header(w, "Program updates", true)
-  text(2, 3, ("Installed on the hub: version %d"):format(VERSION))
+  header(w, compact and "Updates" or "Program updates", true)
+  text(2, 3, fit((compact and "This hub: version %d" or "Installed on the hub: version %d"):format(VERSION), w - 2))
   if not U then
-    text(2, 5, "minerupdate is not installed on this computer.", c(colours.yellow, colours.white))
-    text(2, 6, "See minerupdate.lua: wget it, then 'minerupdate setup USER/REPO'.", c(colours.lightGrey, colours.lightGrey))
+    local y = wrapText(2, 5, "minerupdate is not installed on this computer.", w, c(colours.yellow, colours.white), h)
+    wrapText(2, y, "See minerupdate.lua: wget it, then 'minerupdate setup USER/REPO'.", w, c(colours.lightGrey, colours.lightGrey), h)
     return
   end
   local cfg = U.config()
@@ -1018,15 +1261,19 @@ local function drawUpdate(w, h, now)
     cfg and colours.white or c(colours.yellow, colours.white))
   local checked = updateInfo.busy and "checking now ..." or (updateInfo.checked and ("checked " .. duration(now - updateInfo.checked) .. " ago") or "not checked yet")
   text(2, 5, fit(("Newest: %s  (%s)"):format(updateInfo.newest and ("version " .. updateInfo.newest) or "?", checked), w - 2))
-  if updateInfo.error then text(2, 6, fit("Problem: " .. updateInfo.error, w - 2), c(colours.red, colours.white)) end
-  local y = 8
-  local bx = button(2, y, "[Check now]", "checknow", c(colours.blue, colours.grey), function() os.queueEvent("minerhub_check") end)
+  local y = 6
+  if updateInfo.error then y = wrapText(2, 6, "Problem: " .. updateInfo.error, w, c(colours.red, colours.white), 9) end
+  y = math.max(y + 1, 8)
+  local list = { { "[Check now]", "checknow", c(colours.blue, colours.grey), function() os.queueEvent("minerhub_check") end } }
   local m = cachedNewer()
   if m then
-    button(bx, y, ("[Install version %d]"):format(m.version), "install", c(colours.green, colours.grey), twice("install", installHubUpdate))
-    text(2, y + 1, "Hub first (restarts), then the turtles and the keeper.", c(colours.lightGrey, colours.lightGrey))
+    list[#list + 1] = { ("[Install version %d]"):format(m.version), "install", c(colours.green, colours.grey), twice("install", installHubUpdate) }
   end
-  y = y + 3
+  y = flow(2, y, w, list)
+  if m then
+    y = wrapText(2, y, "Hub first (restarts), then other hubs, the turtles and the keeper.", w, c(colours.lightGrey, colours.lightGrey), h)
+  end
+  y = y + 1
   text(2, y, "Versions:")
   y = y + 1
   local x = 2
@@ -1037,6 +1284,11 @@ local function drawUpdate(w, h, now)
     list[#list + 1] = { ("%s v%d%s"):format(e.msg.label, e.msg.version or 0, note), (e.msg.version or 0) == VERSION }
   end
   if keeperInfo then list[#list + 1] = { ("Keeper v%d"):format(keeperInfo.version or 0), (keeperInfo.version or 0) == VERSION } end
+  for _, hub in pairs(otherHubs) do
+    if (now - hub.seen) / 1000 < 3 * ROLLOUT_EVERY then
+      list[#list + 1] = { ("%s v%d"):format(hub.label, hub.version), hub.version == VERSION }
+    end
+  end
   for _, item in ipairs(list) do
     local label = item[1]
     if x + #label > w then x, y = 2, y + 1 end
@@ -1049,6 +1301,7 @@ end
 ------------------------------------------------------------------ draw
 local function draw()
   local w, h = screen.getSize()
+  compact = w < COMPACT_BELOW
   win = window.create(screen, 1, 1, w, h, false)
   win.setBackgroundColour(colours.black)
   win.clear()
@@ -1113,6 +1366,10 @@ local function key(k)
   if k == keys.backspace then
     view = { name = "main" }
     focusKey = nil
+    return
+  end
+  if view.name == "main" and (k == keys.pageDown or k == keys.pageUp) then
+    mainScroll = math.max(0, mainScroll + (k == keys.pageDown and 3 or -3))
     return
   end
   if #buttons == 0 then return end
@@ -1209,6 +1466,7 @@ local function mainLoop()
       if view.name == "keeper" then redraw() end
     elseif event == "timer" and a == timer then
       checkOffline()
+      helloHubs(os.epoch("utc"))
       offerUpdate(os.epoch("utc"))
       if dirty then saveData() end
       redraw()
@@ -1219,6 +1477,9 @@ local function mainLoop()
       installHubUpdate()
     elseif event == "monitor_touch" or (event == "mouse_click" and not monitor) then
       click(b, d)
+      redraw()
+    elseif event == "mouse_scroll" and view.name == "main" then
+      mainScroll = math.max(0, mainScroll + a)
       redraw()
     elseif event == "char" and view.name == "edit" then
       if #view.newName < MAX_NAME then view.newName = view.newName .. a end
@@ -1241,10 +1502,37 @@ local function updateLoop()
   local wait = 10
   while true do
     local timer = os.startTimer(wait)
+    local fromHub, hubVersion
     while true do
-      local event, id = os.pullEvent()
+      local event, id, version = os.pullEvent()
       if (event == "timer" and id == timer) or event == "minerhub_check" then break end
+      if event == "minerhub_hubupdate" then fromHub, hubVersion = id, version break end
     end
+    if fromHub then
+      -- everything from the other hub: its files (also kept for our own
+      -- turtles), then install and restart
+      updateInfo.busy = true
+      os.queueEvent("minerhub_redraw")
+      local ok, err = pcall(function()
+        local m, problem = U.fetchManifest(fromHub)
+        if not m then error(problem, 0) end
+        if m.version < hubVersion or m.version <= VERSION then error("the other hub has no newer files", 0) end
+        local contents
+        contents, problem = U.collect(m, m.files, fromHub)
+        if not contents then error(problem, 0) end
+        U.saveCache(m, contents)
+        local done
+        done, problem = U.install(m.version, contents, U.targets(m, { ["minerhub.lua"] = "/" .. shell.getRunningProgram() }))
+        if not done then error(problem, 0) end
+        U.restartOnce("minerhub")
+      end)
+      updateInfo.busy = false
+      if ok then os.reboot() end
+      updateInfo.failed[hubVersion] = os.epoch("utc")
+      updateInfo.error = "update from another hub failed: " .. tostring(err)
+      os.queueEvent("minerhub_redraw")
+      wait = UPDATE_CHECK_MINUTES * 60
+    else
     updateInfo.busy = true
     os.queueEvent("minerhub_redraw")
     local ok, err = pcall(checkForUpdate)
@@ -1253,6 +1541,7 @@ local function updateLoop()
     os.queueEvent("minerhub_redraw")
     if ok and AUTO_UPDATE and cachedNewer() then os.queueEvent("minerhub_autoupdate") end
     wait = UPDATE_CHECK_MINUTES * 60
+    end
   end
 end
 
