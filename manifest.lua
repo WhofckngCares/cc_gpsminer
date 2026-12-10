@@ -1,4 +1,4 @@
 return {
-  version = 2,
+  version = 3,
   files = { "gpsminer.lua", "minerhub.lua", "chunkkeeper.lua", "minerupdate.lua" },
 }

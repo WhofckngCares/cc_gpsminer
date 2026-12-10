@@ -58,6 +58,8 @@
       After EMPTY_LAYERS_TO_STOP empty layers the chunk is done.
     * Then it sweeps the floor of the chunk for fallen sand/gravel, places
       torches on the floor (if it has torches) and takes the next chunk.
+    * When finished (or stuck) the turtle keeps telling minerhub where it is,
+      until a key is pressed on it, so a hub that was off still shows it.
     * Mined leaf litter, sticks, saplings and dead bushes are burnt as extra
       fuel (BURN_BONUS_FUEL); the fuel in the fuel slot stays untouched.
     * The area can be made bigger in minerhub ([Edit area]); the turtles
@@ -101,6 +103,8 @@ local STATUS_INTERVAL      = 5     -- seconds between status messages
 local SYNC_INTERVAL        = 15    -- seconds between area updates to other turtles
 local CLAIM_WAIT           = 3     -- seconds to wait for objections after taking a chunk
 local KEEPER_PATIENCE      = 600   -- seconds to wait for a silent chunk keeper before going on without it
+local ANNOUNCE_WHEN_DONE   = true  -- after finishing (or getting stuck) keep telling minerhub where
+                                   -- the turtle is, until a key is pressed on the turtle
 local BURN_BONUS_FUEL      = true  -- burn mined leaf litter, sticks, saplings, dead bushes as extra
                                    -- fuel instead of carrying them home (never the fuel slot)
 local CHUNK                = 16
@@ -2155,6 +2159,7 @@ function F.statusMessage()
     hold   = "run",
     version = VERSION,
     proto  = PROTO,
+    finishedAt = F.finishedAt,
     update = F.updateState and F.updateState.text or nil,
   }
   if pos and S then msg.facing = S.facing end
@@ -2942,6 +2947,7 @@ function F.finish(ok, err)
     print(("Position: %d %d %d"):format(pos.x, pos.y, pos.z))
     F.setStatus("Stuck: " .. tostring(homeErr), true)
   end
+  F.finishedAt = os.epoch("utc")
   sendStatus()
   -- the last message: minerhub keeps it on the card, so send it once more
   sleep(1)
@@ -2952,7 +2958,16 @@ function F.finish(ok, err)
   term.setTextColour(colours.white)
   term.clear()
   term.setCursorPos(1, 1)
-  for i = math.max(1, #logLines - H + 3), #logLines do realPrint(logLines[i]) end
+  for i = math.max(1, #logLines - H + 4), #logLines do realPrint(logLines[i]) end
+  if ANNOUNCE_WHEN_DONE and modem then
+    -- the status messages go on (F.reporter), so a hub that was off or out of
+    -- range (a pocket computer) still learns where this turtle is
+    if term.isColour() then term.setTextColour(colours.yellow) end
+    realPrint("Minerhub still sees this turtle.")
+    realPrint("Press any key to end the program.")
+    term.setTextColour(colours.white)
+    os.pullEvent("key")
+  end
 end
 
 function F.job()

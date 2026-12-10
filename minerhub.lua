@@ -37,6 +37,9 @@
     modem upgrade) the hub uses a compact layout: scroll the turtle list
     with the mouse wheel, [down v]/[^ up] or Page Up/Down. If two hubs make
     the same area bigger at the same moment, both changes are kept.
+    [Find] (a turtle's settings, finished cards) shows where a turtle is
+    from where you stand (GPS): distance, directions, a small radar map and,
+    once you walk a few steps, which way to turn.
 
   UPDATES
     With minerupdate installed and set up (see minerupdate.lua), the hub
@@ -92,10 +95,21 @@ end
 local turtles = {} -- id -> { msg, seen, request, action, alarmed, wasOffline }
 local updateInfo = { lastOffer = 0, lastHello = 0, failed = {} } -- newest, checked, error, busy
 local otherHubs = {} -- id -> { version, label, seen }: other minerhubs (they update each other)
+-- Cards of finished turtles removed with [x]: id -> time. A finished turtle
+-- that still announces itself (or another hub) does not bring the card back.
+local removed = {}
+-- Find page: where this computer is (GPS), and which way the player walks
+-- (a pocket computer cannot know where the player looks, only where he goes)
+local finder = {} -- pos {x,y,z}, at, err, anchor {x,z}, heading (deg, 0 = north), headingAt
+local view -- declared here so openFind can set it (assigned below)
+local function openFind(id)
+  view = { name = "find", id = id }
+  os.queueEvent("minerhub_find") -- wakes the GPS loop
+end
 local areas   = {} -- area id -> area (same format as in gpsminer)
 local dirty   = false
 local keeperInfo -- last message of the chunkkeeper program
-local view    = { name = "main" } -- main / turtle / areas / area / join
+view    = { name = "main" } -- main / turtle / areas / area / join
 local buttons, focusKey = {}, nil
 local confirm = {} -- button key -> time until a second press counts
 -- Small screens (pocket computer: 26 wide) get a compact layout.
@@ -110,6 +124,12 @@ local function loadData()
   local data = textutils.unserialize(f.readAll())
   f.close()
   if type(data) == "table" and type(data.areas) == "table" then areas = data.areas end
+  if type(data) == "table" and type(data.removed) == "table" then
+    local cutoff = os.epoch("utc") - 30 * 86400000
+    for id, t in pairs(data.removed) do
+      if type(t) == "number" and t > cutoff then removed[id] = t end
+    end
+  end
   -- finished turtles (their cards show where they stand)
   if type(data) == "table" and type(data.parked) == "table" then
     for id, p in pairs(data.parked) do
@@ -130,7 +150,7 @@ local function saveData()
     if isParked(entry) then parked[id] = { msg = entry.msg, seen = entry.seen } end
   end
   local f = fs.open(DATA_FILE, "w")
-  f.write(textutils.serialize({ areas = areas, parked = parked }))
+  f.write(textutils.serialize({ areas = areas, parked = parked, removed = removed }))
   f.close()
   dirty = false
 end
@@ -432,6 +452,7 @@ local function drawCard(x, y, w, id, now)
   local xKey = "x" .. id
   local confirming = confirm[xKey] and os.epoch("utc") < confirm[xKey]
   button(x + w - (confirming and 13 or 3), y, "[x]", xKey, titleBg, twice(xKey, function()
+    if isParked(entry) then removed[id] = os.epoch("utc") end
     turtles[id] = nil
     dirty = true
   end))
@@ -473,6 +494,7 @@ local function drawCard(x, y, w, id, now)
       if msg.facing then where = where .. " facing " .. dirs[msg.facing] end
     end
     line(7, where, c(colours.lightBlue, colours.white))
+    if msg.x then button(x + w - 6, y + 7, "[Find]", "find" .. id, c(colours.cyan, colours.grey), function() openFind(id) end) end
     return
   end
   if (entry.request and entry.request ~= msg.hold) or entry.action then
@@ -506,6 +528,7 @@ local function drawCardSmall(x, y, w, id, now)
   local xKey = "x" .. id
   local confirming = confirm[xKey] and os.epoch("utc") < confirm[xKey]
   button(x + w - (confirming and 13 or 3), y, "[x]", xKey, titleBg, twice(xKey, function()
+    if isParked(entry) then removed[id] = os.epoch("utc") end
     turtles[id] = nil
     dirty = true
   end))
@@ -524,6 +547,7 @@ local function drawCardSmall(x, y, w, id, now)
   end
   if msg.phase == "done" or msg.phase == "left" then
     line(2, "Area " .. (msg.areaName or "?"))
+    if msg.x then button(x + w - 6, y + 2, "[Find]", "find" .. id, c(colours.cyan, colours.grey), function() openFind(id) end) end
     local where = "Position unknown"
     if msg.x then
       local dirs = { [0] = "N", "E", "S", "W" }
@@ -653,7 +677,11 @@ local function drawTurtle(w, h, now)
   local y = 3
   text(2, y, fit((compact and "%s, chunk %s" or "Area %s, chunk %s"):format(msg.areaName or "-", msg.chunk or "-"), w - 2))
   y = y + 1
-  if msg.x then text(2, y, ("At %d %d %d"):format(msg.x, msg.y, msg.z)) y = y + 1 end
+  if msg.x then
+    text(2, y, ("At %d %d %d"):format(msg.x, msg.y, msg.z))
+    button(compact and w - 6 or 30, y, "[Find]", "find", c(colours.cyan, colours.grey), function() openFind(id) end)
+    y = y + 1
+  end
   if msg.home then text(2, y, ("Home %d %d %d"):format(msg.home.x, msg.home.y, msg.home.z)) y = y + 1 end
   y = y + 1
 
@@ -1211,21 +1239,66 @@ local function offerUpdate(now)
   end
 end
 
--- Tells the other hubs which version this hub has.
+-- The finished cards this hub knows (and the removed ones), for other hubs:
+-- a hub that was off when a turtle finished (a pocket computer) gets them.
+local function cardsMessage()
+  local parked = {}
+  for id, entry in pairs(turtles) do
+    if isParked(entry) then parked[id] = { msg = entry.msg, seen = entry.seen } end
+  end
+  return { type = "cards", parked = parked, removed = removed }
+end
+
+local function onCards(msg)
+  local changed = false
+  for id, t in pairs(type(msg.removed) == "table" and msg.removed or {}) do
+    if type(t) == "number" and t > (removed[id] or 0) then
+      removed[id] = t
+      changed = true
+      local e = turtles[id]
+      if e and isParked(e) and (e.msg.finishedAt or 0) <= t then turtles[id] = nil end
+    end
+  end
+  for id, p in pairs(type(msg.parked) == "table" and msg.parked or {}) do
+    if type(p) == "table" and type(p.msg) == "table" and p.msg.label and type(p.seen) == "number"
+        and not (removed[id] and (p.msg.finishedAt or 0) <= removed[id]) then
+      local e = turtles[id]
+      if not e or e.seen < p.seen then
+        turtles[id] = { msg = p.msg, seen = p.seen }
+        changed = true
+      end
+    end
+  end
+  if changed then dirty = true os.queueEvent("minerhub_redraw") end
+end
+
+-- Tells the other hubs which version this hub has; every other time also
+-- its finished cards.
 local function helloHubs(now)
   if now - updateInfo.lastHello < ROLLOUT_EVERY * 1000 then return end
   updateInfo.lastHello = now
   rednet.broadcast({ type = "hub", version = VERSION, label = os.getComputerLabel() or ("Hub #" .. os.getComputerID()) }, UPDATE_PROTOCOL)
+  updateInfo.helloCount = (updateInfo.helloCount or 0) + 1
+  local cards = cardsMessage()
+  if updateInfo.helloCount % 2 == 1 and (next(cards.parked) or next(cards.removed)) then
+    rednet.broadcast(cards, UPDATE_PROTOCOL)
+  end
 end
 
 local function onUpdateMessage(sender, msg)
   if msg.type == "hub" and type(msg.version) == "number" then
     local known = otherHubs[sender]
-    otherHubs[sender] = { version = msg.version, label = tostring(msg.label or ("Hub #" .. sender)), seen = os.epoch("utc") }
-    -- a hub that just started: tell it our version right away
-    if not known then updateInfo.lastHello = 0 end
+    local now = os.epoch("utc")
+    otherHubs[sender] = { version = msg.version, label = tostring(msg.label or ("Hub #" .. sender)), seen = now }
+    -- a hub that just started or was away (a pocket computer): tell it our
+    -- version and our finished cards
+    if not known or now - known.seen > 3 * ROLLOUT_EVERY * 1000 then
+      updateInfo.lastHello = 0
+      rednet.send(sender, cardsMessage(), UPDATE_PROTOCOL)
+    end
     return
   end
+  if msg.type == "cards" then onCards(msg) return end
   if msg.type == "update" and type(msg.version) == "number" and msg.version > VERSION and U and not updateInfo.busy then
     -- another hub has a newer version: take it from that hub
     local failedAt = updateInfo.failed[msg.version]
@@ -1298,6 +1371,146 @@ local function drawUpdate(w, h, now)
   end
 end
 
+
+------------------------------------------------------------------ find a turtle
+local atan2 = math.atan2 or math.atan
+local DIR_WORDS = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" }
+
+-- "17 W, 24 N" for a horizontal offset (east = +x, south = +z)
+local function compassText(dx, dz)
+  local parts = {}
+  if dz ~= 0 then parts[#parts + 1] = ("%d %s"):format(math.abs(dz), dz < 0 and "N" or "S") end
+  if dx ~= 0 then parts[#parts + 1] = ("%d %s"):format(math.abs(dx), dx > 0 and "E" or "W") end
+  return table.concat(parts, ", ")
+end
+
+local function drawFind(w, h, now)
+  local entry = turtles[view.id]
+  if not entry then view = { name = "main" } return end
+  local msg = entry.msg
+  header(w, "Find " .. msg.label, true)
+  local x0 = compact and 1 or 2
+  if not msg.x then
+    text(x0, 3, "Position unknown.", c(colours.yellow, colours.white))
+    return
+  end
+  text(x0, 3, fit(("Turtle %d %d %d"):format(msg.x, msg.y, msg.z), w - 9))
+  local age = math.floor((now - entry.seen) / 1000)
+  local ageText = age < 60 and (age .. "s ago") or (duration(now - entry.seen) .. " ago")
+  text(w - #ageText, 3, " " .. ageText, isOffline(entry, now) and c(colours.red, colours.white) or c(colours.lightGrey, colours.lightGrey))
+  local me = finder.pos
+  if not me or not finder.at or now - finder.at > 10000 then
+    text(x0, 4, fit(finder.err or "Locating you (GPS) ...", w - x0), c(colours.yellow, colours.white))
+    wrapText(x0, 6, "Needs GPS hosts in range and a modem on this computer.", w, c(colours.lightGrey, colours.lightGrey), h)
+    if not me then return end
+  else
+    text(x0, 4, fit(("You    %d %d %d"):format(me.x, me.y, me.z), w - x0))
+  end
+  local dx, dy, dz = msg.x - me.x, msg.y - me.y, msg.z - me.z
+  local dist = math.floor(math.sqrt(dx * dx + dz * dz) + 0.5)
+  local near = dist <= 2
+  if near then
+    text(x0, 5, "It is right here!", c(colours.lime, colours.white))
+  else
+    text(x0, 5, fit(("%d blocks: %s"):format(dist, compassText(dx, dz)), w - x0), colours.white)
+  end
+  local vertical = dy == 0 and "Same height" or ("%d blocks %s"):format(math.abs(dy), dy < 0 and "down" or "up")
+  text(x0, 6, vertical, math.abs(dy) > 3 and c(colours.orange, colours.white) or colours.white)
+
+  -- radar: north is up, you are @ in the middle
+  local ry0, ry1 = 8, h - 3
+  local rw, rh = w - 2 * x0 + 1, ry1 - ry0 + 1
+  if rh >= 3 then
+    local hx, hz = math.floor((rw - 1) / 2), math.floor((rh - 1) / 2)
+    local mx, mz = x0 + hx, ry0 + hz
+    local scale = 1
+    for _, s in ipairs({ 1, 2, 4, 8, 16, 32, 64, 128, 256 }) do
+      scale = s
+      if math.abs(dx) / s <= hx and math.abs(dz) / (s * 1.5) <= hz then break end
+    end
+    local area = msg.areaId and areas[msg.areaId]
+    for row = 0, rh - 1 do
+      local line, fgs = {}, {}
+      local wz = me.z + (row - hz) * scale * 1.5
+      for col = 0, rw - 1 do
+        local wx = me.x + (col - hx) * scale
+        if area and wx >= area.x1 - scale / 2 and wx <= area.x2 + scale / 2 and wz >= area.z1 - scale * 0.75 and wz <= area.z2 + scale * 0.75 then
+          line[#line + 1] = ":"
+        else
+          line[#line + 1] = "."
+        end
+      end
+      text(x0, ry0 + row, table.concat(line), c(colours.grey, colours.lightGrey))
+    end
+    local function mark(wx, wz, ch, colour)
+      local col = math.floor((wx - me.x) / scale + 0.5)
+      local row = math.floor((wz - me.z) / (scale * 1.5) + 0.5)
+      local edge = nil
+      if col > hx then col, edge = hx, ">" elseif col < -hx then col, edge = -hx, "<" end
+      if row > hz then row, edge = hz, "v" elseif row < -hz then row, edge = -hz, "^" end
+      text(mx + col, mz + row, edge or ch, colour)
+    end
+    if msg.home then mark(msg.home.x, msg.home.z, "H", c(colours.cyan, colours.white)) end
+    mark(msg.x, msg.z, "T", c(colours.lime, colours.white))
+    text(mx, mz, "@", c(colours.yellow, colours.white))
+    text(x0, 7, fit("@ you  T turtle  H home", w - x0), c(colours.lightGrey, colours.lightGrey))
+    text(x0, ry1 + 1, fit(((compact and "N up, " or "North is up, ") .. "1 char = %d block%s"):format(scale, scale > 1 and "s" or ""), w - x0),
+      c(colours.lightGrey, colours.lightGrey))
+  end
+
+  -- which way to turn, from the direction the player walks
+  local hint, colour
+  if near then
+    hint, colour = vertical, c(colours.lime, colours.white)
+  elseif finder.heading and now - (finder.headingAt or 0) < 15000 then
+    local bearing = math.deg(atan2(dx, -dz)) % 360
+    local rel = (bearing - finder.heading + 540) % 360 - 180
+    local a = math.abs(rel)
+    local side = rel > 0 and "right" or "left"
+    if a <= 22.5 then hint = "^ Straight ahead ^"
+    elseif a <= 67.5 then hint = (rel > 0 and "/ " or "\\ ") .. "Ahead, a bit " .. side
+    elseif a <= 112.5 then hint = rel > 0 and "Turn right  >" or "<  Turn left"
+    elseif a <= 157.5 then hint = "Behind you, " .. side
+    else hint = "v Turn around v" end
+    colour = c(colours.lime, colours.white)
+  else
+    local bearing = math.deg(atan2(dx, -dz)) % 360
+    hint = ("Go %s. Walk a few steps"):format(DIR_WORDS[math.floor((bearing + 22.5) / 45) % 8 + 1])
+    colour = c(colours.lightGrey, colours.lightGrey)
+  end
+  text(x0, h, fit(hint, w - x0), colour)
+end
+
+-- GPS for the find page (beside the main loop: gps.locate waits for answers)
+local function gpsLoop()
+  while true do
+    if view.name == "find" then
+      local x, y, z
+      if gps then x, y, z = gps.locate(2) end
+      local now = os.epoch("utc")
+      if x then
+        finder.pos, finder.at, finder.err = { x = math.floor(x), y = math.floor(y), z = math.floor(z) }, now, nil
+        local a = finder.anchor
+        if not a or (now - (finder.anchorAt or 0)) > 30000 then
+          finder.anchor, finder.anchorAt = { x = x, z = z }, now
+        else
+          local mx, mz = x - a.x, z - a.z
+          if mx * mx + mz * mz >= 4 then -- walked 2 blocks: that is the way the player goes
+            finder.heading, finder.headingAt = math.deg(atan2(mx, -mz)) % 360, now
+            finder.anchor, finder.anchorAt = { x = x, z = z }, now
+          end
+        end
+      else
+        finder.err = "No GPS signal here"
+      end
+      os.queueEvent("minerhub_redraw")
+      sleep(1)
+    else
+      os.pullEvent("minerhub_find")
+    end
+  end
+end
+
 ------------------------------------------------------------------ draw
 local function draw()
   local w, h = screen.getSize()
@@ -1315,6 +1528,7 @@ local function draw()
   elseif view.name == "keeper" then drawKeeper(w, h, now)
   elseif view.name == "edit" then drawEdit(w, h, now)
   elseif view.name == "update" then drawUpdate(w, h, now)
+  elseif view.name == "find" then drawFind(w, h, now)
   else drawMain(w, h, now) end
   win.setVisible(true)
 end
@@ -1385,7 +1599,15 @@ local function key(k)
 end
 
 ------------------------------------------------------------------ messages
+-- true if a finished card changed in a way worth saving
+local function parkedChanged(a, b)
+  if not a or not b then return true end
+  return a.phase ~= b.phase or a.status ~= b.status or a.x ~= b.x or a.y ~= b.y or a.z ~= b.z or a.facing ~= b.facing
+end
+
 local function onStatus(id, msg)
+  local finishedMsg = msg.phase == "done" or msg.phase == "left"
+  if finishedMsg and removed[id] and (msg.finishedAt or 0) <= removed[id] then return end -- removed with [x]
   local entry = turtles[id] or {}
   local old = entry.msg
   entry.msg, entry.seen = msg, os.epoch("utc")
@@ -1394,7 +1616,7 @@ local function onStatus(id, msg)
   entry.alarmed = msg.alert or false
   if (msg.phase == "done" or msg.phase == "left") and old and old.phase ~= msg.phase then ring("chime") end
   -- finished cards are saved (and stay after a restart); also their last update
-  if isParked(entry) or (old ~= nil and isParked({ msg = old })) then dirty = true end
+  if (isParked(entry) or (old ~= nil and isParked({ msg = old }))) and parkedChanged(old, msg) then dirty = true end
 
   if entry.request then
     if entry.request == (msg.hold or "run") or msg.phase == "done" then
@@ -1545,4 +1767,4 @@ local function updateLoop()
   end
 end
 
-parallel.waitForAny(mainLoop, updateLoop)
+parallel.waitForAny(mainLoop, updateLoop, gpsLoop)
