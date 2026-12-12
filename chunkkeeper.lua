@@ -27,9 +27,9 @@
        dimension as the turtles.
     2. Attach a wireless or ender modem (ender modem recommended).
     3. Run "chunkkeeper". It also forceloads its own chunk, so it keeps
-       running when nobody is near - also after a server restart.
-       To start it automatically after a restart, create "startup.lua":
-           shell.run("chunkkeeper")
+       running when nobody is near - also after a server restart. It adds
+       itself to the startup (/startup/chunkkeeper.lua). If you have your
+       own startup.lua, add  shell.run("chunkkeeper")  to it instead.
     4. Optional: add chunks that must always stay loaded (e.g. the GPS
        computers or the minerhub) to ALWAYS_LOADED below.
 
@@ -52,6 +52,7 @@ local ALWAYS_LOADED  = {
 local LOAD_PROTOCOL  = "gpsminer_load"
 local DATA_FILE      = "/chunkkeeper.dat"
 local UPDATE_PROTOCOL = "gpsminer_update" -- update offers of minerhub (minerupdate)
+local AUTOSTART      = true -- start chunkkeeper again after a restart (/startup/chunkkeeper.lua)
 local UPDATER        = "/minerupdate.lua"
 local VERSION        = 0 -- installed release, set by minerupdate
 do
@@ -306,6 +307,34 @@ if ({ ... })[1] == "release" then
   return
 end
 
+-- Starts this program after every restart: writes /startup/minerhub.lua, unless a
+-- startup file already starts it. A startup.lua of the player is left alone
+-- (CraftOS then ignores the /startup folder): a note says what to add.
+local function ensureStartup(name)
+  local function mentions(path)
+    if not fs.exists(path) or fs.isDir(path) then return false end
+    local f = fs.open(path, "r")
+    local s = f.readAll()
+    f.close()
+    return s:find(name, 1, true) ~= nil
+  end
+  if mentions("/startup.lua") or mentions("/startup") then return end
+  if fs.exists("/startup.lua") or (fs.exists("/startup") and not fs.isDir("/startup")) then
+    print(("Note: add  shell.run(%q)  to your startup.lua,"):format(name))
+    print(("so %s starts again after a restart."):format(name))
+    sleep(3)
+    return
+  end
+  local path = "/startup/" .. name .. ".lua"
+  if mentions(path) then return end
+  if not fs.isDir("/startup") then fs.makeDir("/startup") end
+  local f = fs.open(path, "w")
+  f.write(("shell.run(%q)\n"):format("/" .. shell.getRunningProgram()))
+  f.close()
+  print(("%s now starts by itself after a restart (%s)."):format(name, path))
+end
+
+if AUTOSTART then ensureStartup("chunkkeeper") end
 myKey = ownChunk()
 readForeign()
 -- after a restart, wait RELEASE_AFTER before releasing anything: the turtles

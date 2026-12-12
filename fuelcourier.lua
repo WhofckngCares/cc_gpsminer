@@ -202,27 +202,42 @@ function F.forward()
 end
 
 -- Finds the facing by moving (forward or backward) and asking GPS.
+-- Returns the facing, or nil and why not.
 function F.findFacing()
   local x, _, z = F.locate()
-  if not x then return nil end
+  if not x then return nil, "no GPS signal" end
   local function measure(sign)
     local x2, _, z2 = F.locate()
-    if not x2 then return nil end
+    if not x2 then return nil, "no GPS signal after the test move" end
     local dx, dz = (x2 - x) * sign, (z2 - z) * sign
     for d = 0, 3 do if DX[d] == dx and DZ[d] == dz then return d end end
-    return nil
+    return nil, "GPS gave a strange position (are the GPS hosts' coordinates right?)"
   end
-  if turtle.forward() then
-    local d = measure(1)
+  local okF, whyF = turtle.forward()
+  if okF then
+    local d, why = measure(1)
     turtle.back()
-    return d
+    return d, why
   end
-  if turtle.back() then
-    local d = measure(-1)
+  local okB, whyB = turtle.back()
+  if okB then
+    local d, why = measure(-1)
     turtle.forward()
-    return d
+    return d, why
   end
-  return nil
+  return nil, ("cannot move forward (%s) or back (%s)"):format(tostring(whyF), tostring(whyB))
+end
+
+-- Fuel to start with: the fuel items in the inventory only count once they
+-- are burnt. Burns up to START_FUEL (the rest stays cargo).
+local START_FUEL = 1000
+function F.startFuel()
+  if turtle.getFuelLevel() == "unlimited" or turtle.getFuelLevel() >= 200 then return end
+  F.refuelTo(START_FUEL)
+  if turtle.getFuelLevel() < 20 then
+    error("The courier has no fuel. Put fuel (e.g. blaze rods) into it and start it again.", 0)
+  end
+  print(("Burnt fuel from the inventory: fuel level %d."):format(turtle.getFuelLevel()))
 end
 
 -- Flies at cruise height (or higher, around obstacles) to column x, z.
@@ -709,7 +724,18 @@ end
 
 ------------------------------------------------------------------ setup and main loop
 function F.installStartup()
-  if fs.exists("/startup.lua") then return end -- a startup file of the player: not changed
+  if fs.exists("/startup.lua") then
+    -- a startup file of the player: not changed (CraftOS ignores /startup then)
+    local f = fs.open("/startup.lua", "r")
+    local text = f and f.readAll() or ""
+    if f then f.close() end
+    if not text:find("fuelcourier", 1, true) then
+      print('Note: add  shell.run("fuelcourier")  to your startup.lua,')
+      print("so the courier starts again after a restart.")
+    end
+    return
+  end
+  if not fs.isDir("/startup") then fs.makeDir("/startup") end
   local f = fs.open("/startup/fuelcourier.lua", "w")
   f.write('shell.run("' .. shell.getRunningProgram() .. '")\n')
   f.close()
@@ -728,15 +754,14 @@ function F.setup()
   if not x then error("No GPS signal. GPS hosts are needed.", 0) end
   pos = { x = x, y = y, z = z }
   print("Finding the direction (moves one block) ...")
-  facing = F.findFacing()
-  if not facing then
+  local why
+  facing, why = F.findFacing()
+  if not facing and turtle.up() then
     -- go up one and try there
-    if turtle.up() then
-      facing = F.findFacing()
-      turtle.down()
-    end
+    facing, why = F.findFacing()
+    turtle.down()
   end
-  if not facing then error("Cannot find the direction: the turtle needs a free block in front or behind.", 0) end
+  if not facing then error("Cannot find the direction: " .. tostring(why), 0) end
   F.turnTo((facing + 2) % 4)
   if not peripheral.hasType("front", "inventory") then
     F.turnTo((facing + 2) % 4)
@@ -763,25 +788,27 @@ function F.resume()
   if not x then error("No GPS signal. GPS hosts are needed.", 0) end
   pos = { x = x, y = y, z = z }
   F.setStatus(("Continuing: depot %d %d %d"):format(S.depot.x, S.depot.y, S.depot.z))
+  local why
   if F.atDepot() then
-    facing = F.findFacing()
+    facing, why = F.findFacing()
     if not facing and turtle.up() then
-      facing = F.findFacing()
+      facing, why = F.findFacing()
       turtle.down()
     end
   else
     -- somewhere on a trip: up to the cruise height, there the direction
     F.ascend()
-    facing = F.findFacing()
-    if not facing and F.up() then facing = F.findFacing() end
+    facing, why = F.findFacing()
+    if not facing and F.up() then facing, why = F.findFacing() end
   end
-  if not facing then error("Cannot find the direction of the turtle.", 0) end
+  if not facing then error("Cannot find the direction of the turtle: " .. tostring(why), 0) end
   local ok, err = F.goDepot()
   if not ok then error("Cannot get back to the depot: " .. tostring(err), 0) end
   F.faceDepotChest()
 end
 
 function F.main()
+  F.startFuel()
   if S then F.resume() else F.setup() end
   local lastCheck = -1e9
   while true do
@@ -828,9 +855,6 @@ modem = peripheral.find("modem", function(_, m) return m.isWireless() end)
 if not modem then error("The courier needs a wireless or ender modem.", 0) end
 rednet.open(peripheral.getName(modem))
 S = F.load()
-if turtle.getFuelLevel() ~= "unlimited" and turtle.getFuelLevel() < 50 then
-  print("Little fuel: put some fuel into the turtle (it refuels from the depot later).")
-end
 local ok, err
 parallel.waitForAny(function()
   ok, err = pcall(F.main)

@@ -9,8 +9,9 @@
       recommended (an advanced monitor gives colours and touch buttons).
     * Optional: a speaker next to the computer. It rings when a turtle needs
       help or goes offline, and chimes when a turtle has finished.
-    * Run "minerhub". To start it automatically, create a file named
-      "startup.lua" containing:   shell.run("minerhub")
+    * Run "minerhub". It adds itself to the startup (/startup/minerhub.lua),
+      so it starts again after a restart (AUTOSTART). If you have your own
+      startup.lua, add  shell.run("minerhub")  to it instead.
     * The hub remembers the areas, so new turtles can join an area even when
       no other turtle is nearby.
 
@@ -62,6 +63,7 @@ local TEXT_SCALE    = 0.5
 local CARD_WIDTH    = 25
 local CARD_HEIGHT   = 8
 local MAX_CHESTS    = 32
+local AUTOSTART     = true        -- start minerhub again after a restart (/startup/minerhub.lua)
 local UPDATE_CHECK_MINUTES = 60   -- how often to look for a new version on GitHub
 local AUTO_UPDATE   = false       -- true: install a new version without pressing [Update]
 local ROLLOUT_EVERY = 30          -- seconds between update offers to old turtles
@@ -330,6 +332,20 @@ local function fit(text, width)
   return text .. (" "):rep(width - #text)
 end
 
+-- Text that does not fit scrolls: it stands still for 2 seconds, then moves
+-- 4 characters per second and starts again. Text that fits stays as it is.
+local SCROLL_STEP = 0.25
+local scrolling = false -- something scrolls on the screen (faster redraws)
+local function marquee(text, width)
+  if #text <= width then return fit(text, width) end
+  scrolling = true
+  local loop = text .. "   "
+  local pause = 8 -- steps of SCROLL_STEP
+  local phase = math.floor(os.clock() / SCROLL_STEP) % (#loop + pause)
+  local offset = math.max(0, phase - pause)
+  return (loop .. loop):sub(offset + 1, offset + width)
+end
+
 ------------------------------------------------------------------ helpers
 local function ring(kind)
   if not speaker then return end
@@ -488,7 +504,7 @@ local function drawCourierCard(x, y, w, id, now, small)
     dirty = true
   end))
   local statusText = offline and ("OFFLINE %s (%s)"):format(duration(now - entry.seen), msg.status) or msg.status
-  line(1, statusText, statusColour(msg, offline))
+  text(x, y + 1, marquee(statusText, w), statusColour(msg, offline))
   local cargoName = msg.cargoName and msg.cargoName:gsub("^minecraft:", ""):gsub("_", " ") or "fuel"
   local stops = type(msg.plan) == "table" and msg.plan or {}
   local nextText = #stops > 0 and ("Next: %d %d %d%s"):format(stops[1].x, stops[1].y, stops[1].z,
@@ -520,7 +536,7 @@ local function drawCourierCard(x, y, w, id, now, small)
   line(3, spread("Fuel " .. short(msg.fuel), ("Trips %d"):format(msg.trips or 0), w))
   line(4, ("Delivered %s fuel"):format(short(msg.delivered or 0)))
   line(5, nextText, #stops > 0 and c(colours.lime, colours.white) or c(colours.lightGrey, colours.lightGrey))
-  line(6, msg.reply and ("> " .. msg.reply) or "", c(colours.lightGrey, colours.lightGrey))
+  text(x, y + 6, marquee(msg.reply and ("> " .. msg.reply) or "", w), c(colours.lightGrey, colours.lightGrey))
   line(7, "")
   buttonsAt(7)
 end
@@ -550,7 +566,7 @@ local function drawCard(x, y, w, id, now)
   if msg.finishing then statusText = statusText .. " (finishing chunk)" end
   if offline then statusText = ("OFFLINE %s (%s)"):format(duration(ago * 1000), msg.status) end
   if msg.proto ~= PROTO and not offline then statusText = "OTHER VERSION - update it: " .. msg.status end
-  line(1, statusText, (msg.proto ~= PROTO and not offline) and c(colours.yellow, colours.white) or statusColour(msg, offline))
+  text(x, y + 1, marquee(statusText, w), (msg.proto ~= PROTO and not offline) and c(colours.yellow, colours.white) or statusColour(msg, offline))
   for row = 2, 7 do line(row, "") end
 
   if msg.phase == "idle" then
@@ -627,7 +643,7 @@ local function drawCardSmall(x, y, w, id, now)
   local statusText = msg.status
   if offline then statusText = ("OFFLINE %s"):format(duration(ago * 1000)) end
   if msg.proto ~= PROTO and not offline then statusText = "OTHER VERSION: " .. msg.status end
-  line(1, statusText, (msg.proto ~= PROTO and not offline) and c(colours.yellow, colours.white) or statusColour(msg, offline))
+  text(x, y + 1, marquee(statusText, w), (msg.proto ~= PROTO and not offline) and c(colours.yellow, colours.white) or statusColour(msg, offline))
   line(2, "")
   line(3, "")
   if msg.phase == "idle" then
@@ -905,7 +921,7 @@ local function drawTurtle(w, h, now)
   if entry.action then
     text(2, y, "Sending command ...", c(colours.yellow, colours.white))
   elseif msg.reply then
-    text(2, y, fit("Turtle: " .. msg.reply, w - 2))
+    text(2, y, marquee("Turtle: " .. msg.reply, w - 2))
   end
 end
 
@@ -1105,7 +1121,7 @@ local function drawJunk(w, h, now)
   if entry.action then
     text(2, h, "Sending to the turtle ...", c(colours.yellow, colours.white))
   elseif msg.reply then
-    text(2, h, fit("Turtle: " .. msg.reply, w - 2))
+    text(2, h, marquee("Turtle: " .. msg.reply, w - 2))
   end
 end
 
@@ -1197,7 +1213,7 @@ local function drawJoin(w, h, now)
     end
   end
   if y == 7 then text(2, y, "No unfinished area known yet.") end
-  if entry.msg.reply then text(2, h, fit("Turtle: " .. entry.msg.reply, w - 2)) end
+  if entry.msg.reply then text(2, h, marquee("Turtle: " .. entry.msg.reply, w - 2)) end
 end
 
 
@@ -1697,6 +1713,7 @@ end
 
 ------------------------------------------------------------------ draw
 local function draw()
+  scrolling = false
   local w, h = screen.getSize()
   compact = w < COMPACT_BELOW
   win = window.create(screen, 1, 1, w, h, false)
@@ -1851,6 +1868,34 @@ local function checkOffline()
 end
 
 ------------------------------------------------------------------ main loop
+-- Starts this program after every restart: writes /startup/<name>.lua, unless a
+-- startup file already starts it. A startup.lua of the player is left alone
+-- (CraftOS then ignores the /startup folder): a note says what to add.
+local function ensureStartup(name)
+  local function mentions(path)
+    if not fs.exists(path) or fs.isDir(path) then return false end
+    local f = fs.open(path, "r")
+    local s = f.readAll()
+    f.close()
+    return s:find(name, 1, true) ~= nil
+  end
+  if mentions("/startup.lua") or mentions("/startup") then return end
+  if fs.exists("/startup.lua") or (fs.exists("/startup") and not fs.isDir("/startup")) then
+    print(("Note: add  shell.run(%q)  to your startup.lua,"):format(name))
+    print(("so %s starts again after a restart."):format(name))
+    sleep(3)
+    return
+  end
+  local path = "/startup/" .. name .. ".lua"
+  if mentions(path) then return end
+  if not fs.isDir("/startup") then fs.makeDir("/startup") end
+  local f = fs.open(path, "w")
+  f.write(("shell.run(%q)\n"):format("/" .. shell.getRunningProgram()))
+  f.close()
+  print(("%s now starts by itself after a restart (%s)."):format(name, path))
+end
+
+if AUTOSTART then ensureStartup("minerhub") end
 loadData()
 math.randomseed(os.epoch("utc"))
 rednet.broadcast({ type = "areaRequest" }, AREA_PROTOCOL) -- learn areas from running turtles (they answer with their PROTO)
@@ -1858,9 +1903,15 @@ redraw()
 
 local function mainLoop()
   local timer = os.startTimer(1)
+  local scrollTimer
   while true do
+    -- scrolling text: redraw often, but only while something scrolls
+    if scrolling and not scrollTimer then scrollTimer = os.startTimer(SCROLL_STEP) end
     local event, a, b, d = os.pullEvent()
-    if event == "rednet_message" and d == PROTOCOL and type(b) == "table" and b.label then
+    if event == "timer" and a == scrollTimer then
+      scrollTimer = nil
+      redraw()
+    elseif event == "rednet_message" and d == PROTOCOL and type(b) == "table" and b.label then
       onStatus(a, b)
       redraw()
     elseif event == "rednet_message" and d == AREA_PROTOCOL and type(b) == "table" then

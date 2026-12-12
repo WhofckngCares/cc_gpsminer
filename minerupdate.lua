@@ -12,8 +12,9 @@
   belong together.
 
   SETUP (once on every computer and turtle)
-    wget https://raw.githubusercontent.com/USER/REPO/main/minerupdate.lua
-    minerupdate setup USER/REPO              (branch "main"; or: setup USER/REPO BRANCH)
+    wget https://raw.githubusercontent.com/WhofckngCares/cc_gpsminer/main/minerupdate.lua
+    minerupdate setup                        (WhofckngCares/cc_gpsminer, branch "main";
+                                              or: minerupdate setup USER/REPO BRANCH)
     minerupdate install gpsminer             on the mining turtles
     minerupdate install minerhub             on the hub computer
     minerupdate install chunkkeeper          on the command computer
@@ -45,6 +46,7 @@ local CONFIG_FILE     = "/minerupdate.cfg"
 local UPDATE_PROTOCOL = "gpsminer_update"
 local SELF            = "minerupdate.lua"
 local HUB_TIMEOUT     = 5   -- seconds to wait for an answer of minerhub
+local DEFAULT_REPO    = "WhofckngCares/cc_gpsminer" -- used by "minerupdate setup" without a repository
 local PROGRAMS        = { gpsminer = true, minerhub = true, chunkkeeper = true, fuelcourier = true }
 
 ------------------------------------------------------------------ files
@@ -308,7 +310,7 @@ end
 
 local command = args[1] or "status"
 if command == "setup" then
-  local repo, branch, folder = args[2], args[3] or "main", args[4] or ""
+  local repo, branch, folder = args[2] or DEFAULT_REPO, args[3] or "main", args[4] or ""
   if not repo or not repo:match("^[%w_%.%-]+/[%w_%.%-]+$") then
     say("Usage: minerupdate setup USER/REPO [BRANCH] [FOLDER]", colours.red)
     return

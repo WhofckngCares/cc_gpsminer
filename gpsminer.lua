@@ -213,7 +213,15 @@ local function print(...)
   for i = 1, select("#", ...) do parts[#parts + 1] = tostring((select(i, ...))) end
   local text = table.concat(parts, " ")
   if workScreen then
-    for line in (text .. "\n"):gmatch("([^\n]*)\n") do logLines[#logLines + 1] = line end
+    -- long lines are wrapped (the log shows the last rows on the work screen)
+    for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+      local width = term.getSize()
+      if #line > width and F.wrap then
+        for _, part in ipairs(F.wrap(line, width)) do logLines[#logLines + 1] = part end
+      else
+        logLines[#logLines + 1] = line
+      end
+    end
     while #logLines > 20 do table.remove(logLines, 1) end
     os.queueEvent("gpsminer_redraw")
   else
@@ -257,6 +265,17 @@ function F.installStartup()
     print("Note: /startup is a file. Add 'gpsminer resume' to it")
     print("to continue automatically after a restart.")
     return
+  end
+  if fs.exists("/startup.lua") then
+    -- CraftOS ignores the /startup folder when a startup.lua exists
+    local f = fs.open("/startup.lua", "r")
+    local text = f and f.readAll() or ""
+    if f then f.close() end
+    if not text:find("gpsminer", 1, true) then
+      print("Note: this turtle has a startup.lua, so the job will NOT")
+      print("continue by itself after a restart. Add to startup.lua:")
+      print('  if fs.exists("/startup/gpsminer_resume.lua") then shell.run("/startup/gpsminer_resume.lua") end')
+    end
   end
   if not fs.isDir("/startup") then fs.makeDir("/startup") end
   local f = fs.open(STARTUP_FILE, "w")
@@ -2569,12 +2588,25 @@ function F.drawMap(y1, rows)
   F.put(lx, y1 + 4, "<> here", colours.white)
 end
 
+-- The status line (row 2). Text that does not fit scrolls: 2 s still, then
+-- 4 characters per second (F.screenLoop redraws it often then).
+function F.statusLine()
+  local fg = F.cl(colours.lime, colours.white)
+  if status.alert then fg = F.cl(colours.red, colours.white) elseif S and S.hold then fg = F.cl(colours.yellow, colours.white) end
+  local s = status.text
+  if #s > W then
+    local loop = s .. "   "
+    local phase = math.floor(os.clock() / 0.25) % (#loop + 8)
+    local offset = math.max(0, phase - 8)
+    s = (loop .. loop):sub(offset + 1, offset + W)
+  end
+  F.put(1, 2, F.fit(s, W), fg)
+end
+
 function F.drawWork()
   if not S then return end
   F.titleBar("gpsminer - " .. (os.getComputerLabel() or ("turtle " .. ID)))
-  local fg = F.cl(colours.lime, colours.white)
-  if status.alert then fg = F.cl(colours.red, colours.white) elseif S.hold then fg = F.cl(colours.yellow, colours.white) end
-  F.put(1, 2, F.fit(status.text, W), fg)
+  F.statusLine()
   local total, done = F.countChunks(S.area)
   F.put(1, 3, F.fit(("Area %s: %d/%d chunks done"):format(S.area.name, done, total), W))
   F.put(1, 4, F.fit(("Layer %d  Fuel %s  Torches %d"):format(pos.y - S.area.floor, F.shortNumber(turtle.getFuelLevel()), torchCount), W))
@@ -2671,10 +2703,16 @@ function F.screenLoop()
   while true do
     if workScreen and not asking then pcall(F.drawWork) end
     local timer = os.startTimer(2)
+    -- a status text that does not fit scrolls: its line is redrawn often
+    local fast = #status.text > W and os.startTimer(0.25)
     local edit = false
     repeat
       local event, id = os.pullEventRaw()
       edit = event == "gpsminer_junkedit"
+      if event == "timer" and id == fast then
+        if workScreen and not asking and S then pcall(F.statusLine) end
+        fast = #status.text > W and os.startTimer(0.25)
+      end
     until (event == "timer" and id == timer) or event == "gpsminer_redraw" or edit
     if edit and S and workScreen and not asking then
       uiEditing = true -- the turtle stays in place while the editor is open
