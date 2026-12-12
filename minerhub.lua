@@ -37,6 +37,9 @@
     modem upgrade) the hub uses a compact layout: scroll the turtle list
     with the mouse wheel, [down v]/[^ up] or Page Up/Down. If two hubs make
     the same area bigger at the same moment, both changes are kept.
+    Fuel: the cards show fuel (with the fuel items it carries) and about
+    how much work time it lasts; [More] -> [Fuel] shows the fuel use per hour
+    and the fuel chests (a chest that several turtles share counts once).
     [Find] (a turtle's settings, finished cards) shows where a turtle is
     from where you stand (GPS): distance, directions, a small radar map and,
     once you walk a few steps, which way to turn.
@@ -286,6 +289,36 @@ local function duration(ms)
   return ("%d:%02d:%02d"):format(h, m, s % 60)
 end
 
+-- Short time: 45m, 2h40, 12h, 3d
+local function hm(seconds)
+  local m = math.floor(seconds / 60)
+  if m < 60 then return m .. "m" end
+  local h = math.floor(m / 60)
+  if h < 10 then return ("%dh%02d"):format(h, m % 60) end
+  if h < 100 then return h .. "h" end
+  return math.floor(h / 24) .. "d"
+end
+
+-- Fuel in the turtle and as items in it (fuel slot, mined fuel).
+local function fuelTotal(msg)
+  if type(msg.fuel) ~= "number" then return nil end
+  return msg.fuel + (msg.fuelItems or 0)
+end
+
+-- Seconds of work left with that fuel (nil while the use is not measured).
+local function fuelLeft(msg)
+  local total = fuelTotal(msg)
+  if not total or not msg.fuelRate or msg.fuelRate <= 0 then return nil end
+  return total / msg.fuelRate * 3600
+end
+
+local function fuelText(msg)
+  local total = fuelTotal(msg)
+  if not total then return "Fuel " .. tostring(msg.fuel) end
+  local left = fuelLeft(msg)
+  return "Fuel " .. short(total) .. (left and (" ~" .. hm(left)) or "")
+end
+
 local function spread(left, right, width)
   local gap = width - #left - #right
   if gap < 1 then return (left .. " " .. right):sub(1, width) end
@@ -480,7 +513,9 @@ local function drawCard(x, y, w, id, now)
   line(2, spread("Area " .. (msg.areaName or "?"), ("%d/%d"):format(msg.chunksDone or 0, msg.chunks or 0), w))
   line(3, spread("Layer " .. (msg.layer or 0), "Mined " .. short(msg.mined or 0), w))
   local fuelLow = type(msg.fuel) == "number" and msg.fuel < 500
-  line(4, spread("Fuel " .. short(msg.fuel), ("Torch %d Inv %d"):format(msg.torches or 0, msg.slots or 0), w),
+  local left = fuelLeft(msg)
+  if left and left < 1800 then fuelLow = true end
+  line(4, spread(fuelText(msg), ("T%d Inv %d"):format(msg.torches or 0, msg.slots or 0), w),
     fuelLow and c(colours.red, colours.white) or colours.white)
   line(5, spread("Time " .. duration(elapsed), short((msg.mined or 0) / hours) .. "/h", w))
   bar(x, y + 6, w, (msg.chunks or 0) > 0 and (msg.chunksDone or 0) / msg.chunks or 0)
@@ -557,7 +592,9 @@ local function drawCardSmall(x, y, w, id, now)
     return
   end
   local fuelLow = type(msg.fuel) == "number" and msg.fuel < 500
-  line(2, spread(("Fuel %s Inv %d"):format(short(msg.fuel), msg.slots or 0), ("L%d %s"):format(msg.layer or 0, short(msg.mined or 0)), w),
+  local left = fuelLeft(msg)
+  if left and left < 1800 then fuelLow = true end
+  line(2, spread(fuelText(msg), ("Inv %d"):format(msg.slots or 0), w),
     fuelLow and c(colours.red, colours.white) or colours.white)
   if (entry.request and entry.request ~= msg.hold) or entry.action then
     line(3, "Sending command ...", c(colours.yellow, colours.lightGrey))
@@ -668,6 +705,81 @@ local function drawMain(w, h, now)
 end
 
 ------------------------------------------------------------------ turtle view
+-- The fuel chests the turtles reported, by position (several turtles can
+-- share one): the newest content, who uses it and their fuel use together.
+local function fuelChests(now)
+  local chests = {}
+  for id, e in pairs(turtles) do
+    for _, ch in ipairs(type(e.msg.fuelChests) == "table" and e.msg.fuelChests or {}) do
+      if type(ch.x) == "number" and type(ch.fuel) == "number" then
+        local key = ch.x .. "," .. ch.y .. "," .. ch.z
+        local info = chests[key]
+        if not info then
+          info = { x = ch.x, y = ch.y, z = ch.z, users = {}, rate = 0 }
+          chests[key] = info
+        end
+        if not info.at or (ch.at or 0) > info.at then info.fuel, info.at = ch.fuel, ch.at or 0 end
+        if not isParked(e) and not isOffline(e, now) then
+          info.users[#info.users + 1] = id
+          info.rate = info.rate + (e.msg.fuelRate or 0)
+        end
+      end
+    end
+  end
+  return chests
+end
+
+local function drawFuel(w, h, now)
+  local entry = turtles[view.id]
+  if not entry then view = { name = "main" } return end
+  local msg = entry.msg
+  header(w, msg.label .. " - fuel", true)
+  local x0 = compact and 1 or 2
+  local col = compact and 15 or 18
+  local function row(y, label, value, fg)
+    text(x0, y, label)
+    text(col, y, fit(value, w - col + 1), fg)
+  end
+  local total = fuelTotal(msg)
+  row(3, "In the turtle", thousands(msg.fuel or 0))
+  row(4, "As items", thousands(msg.fuelItems or 0), c(colours.lightGrey, colours.lightGrey))
+  row(5, "Together", total and thousands(total) or "?")
+  if msg.fuelRate then
+    row(6, compact and "Use per hour" or "Use per hour", short(math.floor(msg.fuelRate + 0.5)) .. (compact and "" or " (while working)"))
+  else
+    row(6, "Use per hour", "measuring ...", c(colours.lightGrey, colours.lightGrey))
+  end
+  local left = fuelLeft(msg)
+  row(7, "Lasts", left and ("~" .. hm(left) .. " of work") or "-", left and left < 1800 and c(colours.red, colours.white) or colours.white)
+  -- the fuel chests at its home, shared ones counted once
+  local all = fuelChests(now)
+  local share, y = 0, 9
+  text(x0, y, compact and "Fuel chests (last visit):" or "Fuel chests (seen at its last visit home):")
+  y = y + 1
+  local mine = type(msg.fuelChests) == "table" and msg.fuelChests or {}
+  if #mine == 0 then
+    text(x0, y, "none seen yet", c(colours.lightGrey, colours.lightGrey))
+  end
+  for _, ch in ipairs(mine) do
+    local info = all[ch.x .. "," .. ch.y .. "," .. ch.z]
+    if info and y + 1 <= h - 2 then
+      local users = math.max(1, #info.users)
+      local lasts = info.rate > 0 and ("~" .. hm(info.fuel / info.rate * 3600)) or "-"
+      if msg.fuelRate and info.rate > 0 then share = share + info.fuel * msg.fuelRate / info.rate
+      elseif info.rate == 0 then share = share + info.fuel / users end
+      text(x0, y, fit(("%d %d %d: %s fuel"):format(info.x, info.y, info.z, info.fuel > 0 and short(info.fuel) or "empty"), w - x0),
+        info.fuel == 0 and c(colours.red, colours.white) or colours.white)
+      text(x0 + 1, y + 1, fit((compact and "%d turtle%s %s, %s ago" or "%d turtle%s, %s, seen %s ago"):format(users, users > 1 and "s" or "", lasts, hm((now - info.at) / 1000)), w - x0 - 1),
+        c(colours.lightGrey, colours.lightGrey))
+      y = y + 2
+    end
+  end
+  if total and msg.fuelRate and #mine > 0 then
+    local with = (total + share) / msg.fuelRate * 3600
+    text(x0, h, fit(((compact and "With chests: ~%s" or "With its share of the chests: ~%s")):format(hm(with)), w - x0), c(colours.lime, colours.white))
+  end
+end
+
 local function drawTurtle(w, h, now)
   local id = view.id
   local entry = turtles[id]
@@ -683,6 +795,10 @@ local function drawTurtle(w, h, now)
     y = y + 1
   end
   if msg.home then text(2, y, ("Home %d %d %d"):format(msg.home.x, msg.home.y, msg.home.z)) y = y + 1 end
+  if fuelTotal(msg) then
+    text(2, y, fit(fuelText(msg) .. (msg.fuelRate and (", " .. short(math.floor(msg.fuelRate + 0.5)) .. "/h") or ""), w - 2))
+    y = y + 1
+  end
   y = y + 1
 
   local col = compact and 15 or 19
@@ -705,11 +821,12 @@ local function drawTurtle(w, h, now)
     text(2, y, "(no changes)", c(colours.grey, colours.grey))
   end
   y = y + 2
-  button(2, y, "[Junk list]", "junklist", c(colours.brown, colours.grey), function()
+  local bx2 = button(2, y, "[Junk list]", "junklist", c(colours.brown, colours.grey), function()
     local list = {}
     for i, name in ipairs(msg.junkList or {}) do list[i] = name end
     view = { name = "junk", id = id, list = list, page = 1 }
   end)
+  button(bx2, y, "[Fuel]", "fuel", c(colours.brown, colours.grey), function() view = { name = "fuel", id = id } end)
   y = y + 2
   button(2, y, "[Mark chunk finished]", "finish", c(colours.orange, colours.grey), twice("finish", function()
     sendAction(id, "finish")
@@ -1529,6 +1646,7 @@ local function draw()
   elseif view.name == "edit" then drawEdit(w, h, now)
   elseif view.name == "update" then drawUpdate(w, h, now)
   elseif view.name == "find" then drawFind(w, h, now)
+  elseif view.name == "fuel" then drawFuel(w, h, now)
   else drawMain(w, h, now) end
   win.setVisible(true)
 end

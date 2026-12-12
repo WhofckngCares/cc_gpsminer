@@ -128,6 +128,11 @@ local LOAD_PROTOCOL = "gpsminer_load"  -- chunk loading by the chunkkeeper progr
 local STATE_FILE    = "/.gpsminer_state"
 local STARTUP_FILE  = "/startup/gpsminer_resume.lua"
 
+-- Fuel per item (measured when an item is burnt; these are the usual values).
+local FUEL_VALUES = {
+  ["minecraft:coal"] = 80, ["minecraft:charcoal"] = 80, ["minecraft:coal_block"] = 800,
+  ["minecraft:lava_bucket"] = 1000, ["minecraft:blaze_rod"] = 120, ["minecraft:dried_kelp_block"] = 200,
+}
 local FUEL_NAMES = {
   ["minecraft:coal"]             = true,
   ["minecraft:charcoal"]         = true,
@@ -633,6 +638,40 @@ function F.slotHasFuel(slot)
   return ok
 end
 
+-- Fuel per item of `name` (measured, else the usual value, else nil).
+function F.fuelValue(name)
+  return (S and S.fuelValues and S.fuelValues[name]) or FUEL_VALUES[name]
+end
+
+-- Something that does not belong into the fuel slot? Real fuel (coal,
+-- charcoal, lava, ...) and an empty bucket do; mined blocks do not, also
+-- not burnable ones like planks or logs (they would block the real fuel).
+function F.wrongInFuelSlot()
+  local item = turtle.getItemDetail(FUEL_SLOT)
+  if not item or item.name == "minecraft:bucket" then return false end
+  if S and S.fuelName and item.name == S.fuelName then return false end
+  if FUEL_NAMES[item.name] then return false end
+  return true
+end
+
+-- Picked-up items go into the next free slot, which can be the empty fuel
+-- slot. Moves such an item to a free storage slot. Returns false if that
+-- is not possible (the inventory is full).
+function F.cleanFuelSlot()
+  local item = turtle.getItemDetail(FUEL_SLOT)
+  if item and S and FUEL_NAMES[item.name] and item.name ~= S.fuelName then
+    S.fuelName = item.name -- real fuel of another kind: use it
+    return true
+  end
+  if not F.wrongInFuelSlot() then return true end
+  local slot = F.freeSlot(true)
+  if not slot then return false end
+  turtle.select(FUEL_SLOT)
+  turtle.transferTo(slot)
+  turtle.select(1)
+  return turtle.getItemCount(FUEL_SLOT) == 0
+end
+
 function F.rememberFuel()
   local detail = turtle.getItemDetail(FUEL_SLOT)
   if detail and detail.name ~= "minecraft:bucket" and F.slotHasFuel(FUEL_SLOT) then
@@ -643,9 +682,18 @@ end
 function F.refuelFromSlot(target)
   if F.unlimitedFuel() then return true end
   target = math.min(target, F.fuelLimit())
+  F.cleanFuelSlot()
+  if F.wrongInFuelSlot() then return turtle.getFuelLevel() >= target end
   turtle.select(FUEL_SLOT)
   while turtle.getFuelLevel() < target and turtle.getItemCount(FUEL_SLOT) > 0 do
+    local item = turtle.getItemDetail(FUEL_SLOT)
+    local before = turtle.getFuelLevel()
     if not turtle.refuel(1) then break end
+    local gained = turtle.getFuelLevel() - before
+    if item and gained > 0 and turtle.getFuelLevel() < F.fuelLimit() and S then
+      S.fuelValues = S.fuelValues or {}
+      S.fuelValues[item.name] = gained
+    end
   end
   turtle.select(1)
   return turtle.getFuelLevel() >= target
@@ -715,17 +763,14 @@ function F.findSlot(names)
 end
 
 function F.inventoryFull()
-  local fuelItem = turtle.getItemDetail(FUEL_SLOT)
-  if fuelItem and fuelItem.name ~= "minecraft:bucket" and not F.slotHasFuel(FUEL_SLOT) then
-    return true
-  end
-  -- keep 2 slots free: one step can dig several different blocks
-  -- (falling gravel, the blocks above and below)
+  if not F.cleanFuelSlot() then return true end
+  -- keep 3 slots free: one step can dig three different blocks (in front,
+  -- above, below), and what does not fit would end up in the fuel slot
   local free = 0
   for slot = 1, LAST_STORAGE_SLOT do
     if turtle.getItemCount(slot) == 0 then free = free + 1 end
   end
-  return free < 2
+  return free < 3
 end
 
 function F.usedSlots()
@@ -1137,10 +1182,29 @@ function F.goHome()
 end
 
 -- Rough number of moves from the home to a target (for the fuel estimate).
+-- Blocks to walk on the planned way home (through the chunks on the route,
+-- which can be much longer than the straight line). Cached per chunk.
+F.routeCache = {}
+function F.routeBlocks(t)
+  local from = F.chunkKey(t.x, t.z)
+  local ex, ez = F.entryOf(S.home)
+  local to = F.chunkKey(ex, ez)
+  if not rects[from] or not rects[to] then return 0 end
+  local c = F.routeCache[from]
+  if not c or os.clock() - c.at > 60 then
+    local ok, path = pcall(F.route, from, to)
+    c = { chunks = ok and #path or 1, at = os.clock() }
+    F.routeCache[from] = c
+  end
+  -- across a chunk up to 1.5 chunk widths (in at one side, out at another)
+  return math.floor(c.chunks * CHUNK * 1.5)
+end
+
 function F.distFromHome(t)
   local ex, ez = F.entryOf(S.home)
   local lane = S.area.floor + 2
-  return math.abs(t.x - ex) + math.abs(t.z - ez) + ROUTE_MARGIN
+  local straight = math.abs(t.x - ex) + math.abs(t.z - ez) + ROUTE_MARGIN
+  return math.max(straight, F.routeBlocks(t))
     + math.abs(t.y - lane) + math.abs(lane - S.home.y) + 2
 end
 
@@ -1203,7 +1267,7 @@ function F.dropAllHere(keep)
       end
     end
   end
-  if turtle.getItemCount(FUEL_SLOT) > 0 and not F.slotHasFuel(FUEL_SLOT) then
+  if F.wrongInFuelSlot() or (turtle.getItemCount(FUEL_SLOT) > 0 and not F.slotHasFuel(FUEL_SLOT)) then
     turtle.select(FUEL_SLOT)
     turtle.drop()
     if turtle.getItemCount(FUEL_SLOT) > 0 then
@@ -1217,19 +1281,46 @@ end
 
 -- Unloads into the storage chests, bottom one first. Keeps torches and one
 -- stack of filler unless `everything` is set.
+-- Enough fuel to climb to the top storage chest and back? Takes fuel from
+-- the fuel slot, mined fuel or the fuel chests if needed.
+function F.fuelForClimb()
+  if F.unlimitedFuel() then return true end
+  local need = F.storageClimb() + 4 -- one level more: to look for a chest put there later
+  if turtle.getFuelLevel() >= need then return true end
+  if F.refuelFromSlot(need) then return true end
+  F.absorbMinedFuel()
+  if F.refuelFromSlot(need) then return true end
+  F.burnBonusFuel()
+  if turtle.getFuelLevel() >= need then return true end
+  F.fuelFromSideChests(need)
+  return turtle.getFuelLevel() >= need
+end
+
 function F.unload(everything)
   F.burnBonusFuel()
   local keep = everything and {} or F.keptSlots()
-  local warned, attempt = false, 0
+  local warned, attempt, noFuel = false, 0, false
   while true do
     attempt = attempt + 1
     F.face(F.backDir())
     local done = F.inventoryInFront() and F.dropAllHere(keep)
     local climb = attempt == 1 or attempt % 6 == 0
-    if climb and not F.unlimitedFuel() and turtle.getFuelLevel() < F.storageClimb() + 2 then climb = false end
-    while climb and not done and pos.y < S.home.y + S.storageLevels - 1 do
+    if climb and not done then
+      noFuel = not F.fuelForClimb()
+      if noFuel then climb = false end
+    end
+    F.face(F.backDir())
+    -- up through the known chests, and one level more: a chest the player
+    -- put on top later is found and used from now on
+    while climb and not done and pos.y < S.home.y + math.min(S.storageLevels, MAX_STORAGE_CHESTS - 1) do
       if not F.move("up", { noDig = true }) then break end
       if not F.inventoryInFront() then break end
+      local level = pos.y - S.home.y + 1
+      if level > S.storageLevels then
+        S.storageLevels = level
+        F.save()
+        print(("Found another storage chest (%d now)."):format(level))
+      end
       done = F.dropAllHere(keep)
     end
     while pos.y > S.home.y do F.mustMove("down", { noDig = true }) end
@@ -1237,10 +1328,17 @@ function F.unload(everything)
       if warned then print("Unloaded, thanks!") end
       return
     end
-    if not warned then
+    if noFuel then
+      -- the upper chests are not full: the turtle cannot get up there
+      if warned ~= "fuel" then
+        print("The bottom chest is full and there is no fuel to reach the chests above. Please put fuel into the turtle or the fuel chest...")
+        F.setStatus("No fuel to reach the upper chests!", true)
+        warned = "fuel"
+      end
+    elseif warned ~= "full" then
       print("All storage chests are full (or missing)! Please make room...")
       F.setStatus("Storage chests full!", true)
-      warned = true
+      warned = "full"
     end
     sleep(10)
   end
@@ -1269,13 +1367,78 @@ function F.takeFromChest(isWanted, target)
     pcall(chest.pushItems, peripheral.getName(chest), from, nil, 1)
   end
   turtle.select(target)
-  local got = turtle.suck()
+  -- only as many as fit into the target slot: the rest would spill into the
+  -- next slots, after slot 15 into the fuel slot
+  local space = turtle.getItemSpace(target)
+  local got = space > 0 and turtle.suck(space)
   if parked then
     turtle.select(parked)
     turtle.drop()
   end
   turtle.select(1)
   return got
+end
+
+------------------------------------------------------------------ fuel statistics
+-- Fuel used per hour of work: only intervals in which the turtle used fuel
+-- count (waiting at home or paused does not). Recent work counts most
+-- (about the last half hour). Kept in S.fuelUse { used, active }.
+local fuelSample = {}
+function F.trackFuel()
+  if not S or F.unlimitedFuel() then return end
+  local now, level = os.epoch("utc") / 1000, turtle.getFuelLevel()
+  if fuelSample.level and fuelSample.at then
+    local used, dt = fuelSample.level - level, now - fuelSample.at
+    if used > 0 and dt > 0 and dt < 120 then
+      local u = S.fuelUse or { used = 0, active = 0 }
+      local keep = math.exp(-dt / 1800)
+      u.used, u.active = u.used * keep + used, u.active * keep + dt
+      S.fuelUse = u
+    end
+  end
+  fuelSample.level, fuelSample.at = level, now
+end
+
+-- Fuel per hour of work, or nil while there is too little to go by.
+function F.fuelRate()
+  local u = S and S.fuelUse
+  if not u or u.active < 120 then return nil end
+  return u.used / u.active * 3600
+end
+
+-- Fuel carried as items: the fuel slot and mined fuel of the same kind.
+function F.carriedFuel()
+  local total = 0
+  for slot = 1, FUEL_SLOT do
+    local item = turtle.getItemDetail(slot)
+    if item and (slot == FUEL_SLOT or item.name == (S and S.fuelName)) and FUEL_NAMES[item.name] then
+      total = total + item.count * (F.fuelValue(item.name) or 0)
+    end
+  end
+  return total
+end
+
+-- Looks into the fuel chests left and right of the home (at home only) and
+-- remembers how much fuel is in them, with their position: minerhub adds up
+-- chests that several turtles share.
+function F.scanFuelChests()
+  if not S or F.unlimitedFuel() then return end
+  local list = {}
+  for _, side in ipairs(F.sideDirs()) do
+    F.face(side)
+    local chest = F.inventoryInFront() and peripheral.wrap("front")
+    if chest and chest.list then
+      local ok, items = pcall(chest.list)
+      if ok and type(items) == "table" then
+        local fuel = 0
+        for _, item in pairs(items) do
+          if FUEL_NAMES[item.name] then fuel = fuel + item.count * (F.fuelValue(item.name) or 0) end
+        end
+        list[#list + 1] = { x = S.home.x + DX[side], y = S.home.y, z = S.home.z + DZ[side], fuel = fuel, at = os.epoch("utc") }
+      end
+    end
+  end
+  S.fuelChests = list
 end
 
 function F.sideDirs()
@@ -1288,11 +1451,15 @@ function F.fuelFromSideChests(need)
     F.face(side)
     if F.inventoryInFront() then
       for _ = 1, 200 do
-        if turtle.getItemCount(FUEL_SLOT) > 0 and not F.slotHasFuel(FUEL_SLOT) then
+        if F.wrongInFuelSlot() or (turtle.getItemCount(FUEL_SLOT) > 0 and not F.slotHasFuel(FUEL_SLOT)) then
           if not F.moveFuelSlotToStorage() then break end
         end
         if turtle.getItemCount(FUEL_SLOT) == 0 then
           if not F.takeFromChest(function(name) return FUEL_NAMES[name] end, FUEL_SLOT) then
+            -- a chest the turtle can look into has no fuel: done. Only a
+            -- container it cannot look into is tried blindly.
+            local chest = peripheral.wrap("front")
+            if chest and chest.list then break end
             turtle.select(FUEL_SLOT)
             local got = turtle.suck()
             turtle.select(1)
@@ -1368,6 +1535,7 @@ function F.service(target)
     if turtle.getFuelLevel() < REFUEL_TARGET then F.fuelFromSideChests(REFUEL_TARGET) end
   end
   F.restockTorches()
+  F.scanFuelChests()
   F.face(F.backDir())
   if F.inventoryInFront() then F.dropAllHere(F.keptSlots()) end -- empty buckets
 end
@@ -2111,10 +2279,20 @@ function F.gpsFacing(x, z)
     if not x2 then return nil end
     return F.directionOf(x2 - x, z2 - z)
   end
+  -- the same backwards: e.g. at home facing the storage chests
+  local function measureBack()
+    local x2, _, z2 = F.locate()
+    turtle.forward()
+    if not x2 then return nil end
+    local moved = F.directionOf(x2 - x, z2 - z)
+    return moved and (moved + 2) % 4
+  end
   if turtle.forward() then return measure() end
+  if turtle.back() then return measureBack() end
   if turtle.up() then
     local dir
-    if turtle.forward() then dir = measure() end
+    if turtle.forward() then dir = measure()
+    elseif turtle.back() then dir = measureBack() end
     turtle.down()
     return dir
   end
@@ -2160,6 +2338,9 @@ function F.statusMessage()
     version = VERSION,
     proto  = PROTO,
     finishedAt = F.finishedAt,
+    fuelRate = S and F.fuelRate() or nil,
+    fuelItems = S and F.carriedFuel() or nil,
+    fuelChests = S and S.fuelChests or nil,
     update = F.updateState and F.updateState.text or nil,
   }
   if pos and S then msg.facing = S.facing end
@@ -2201,6 +2382,7 @@ function F.reporter()
   while true do
     torchCount = F.countItems(TORCH_NAMES)
     carriedNames = F.carriedItems()
+    F.trackFuel()
     sendStatus()
     if S and os.clock() - lastSync >= SYNC_INTERVAL then
       broadcastArea()
