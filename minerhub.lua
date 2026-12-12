@@ -470,7 +470,63 @@ local function header(w, title, back)
 end
 
 ------------------------------------------------------------------ main view
+-- The card of a fuel courier (fuelcourier.lua): full (8 rows) or small (4).
+local function drawCourierCard(x, y, w, id, now, small)
+  local entry = turtles[id]
+  local msg = entry.msg
+  local offline = isOffline(entry, now)
+  local function line(row, s, fg, bg) text(x, y + row, fit(s, w), fg, bg) end
+  local titleBg = c(colours.cyan, colours.grey)
+  if msg.alert and not offline then titleBg = c(colours.red, colours.grey) end
+  local title = " " .. msg.label .. (msg.label:lower():find("courier") and "" or " (courier)")
+  if (msg.version or 0) ~= VERSION then title = title .. " v" .. tostring(msg.version or 0) end
+  line(0, title, colours.white, titleBg)
+  local xKey = "x" .. id
+  local confirming = confirm[xKey] and os.epoch("utc") < confirm[xKey]
+  button(x + w - (confirming and 13 or 3), y, "[x]", xKey, titleBg, twice(xKey, function()
+    turtles[id] = nil
+    dirty = true
+  end))
+  local statusText = offline and ("OFFLINE %s (%s)"):format(duration(now - entry.seen), msg.status) or msg.status
+  line(1, statusText, statusColour(msg, offline))
+  local cargoName = msg.cargoName and msg.cargoName:gsub("^minecraft:", ""):gsub("_", " ") or "fuel"
+  local stops = type(msg.plan) == "table" and msg.plan or {}
+  local nextText = #stops > 0 and ("Next: %d %d %d%s"):format(stops[1].x, stops[1].y, stops[1].z,
+    #stops > 1 and (" +" .. (#stops - 1)) or "") or "No delivery planned"
+  local function buttonsAt(row)
+    if offline then return end
+    if entry.request and entry.request ~= msg.hold or entry.action then
+      line(row, "Sending command ...", c(colours.yellow, colours.lightGrey))
+      return
+    end
+    local bx = x
+    if (msg.hold or "run") ~= "run" then
+      bx = button(bx, y + row, "[Go on]", "run" .. id, c(colours.green, colours.grey), function() sendHold(id, "run") end)
+    else
+      bx = button(bx, y + row, "[Pause]", "pause" .. id, c(colours.orange, colours.grey), function() sendHold(id, "pause") end)
+    end
+    if msg.hold ~= "home" and not small then
+      bx = button(bx, y + row, "[Home]", "home" .. id, c(colours.purple, colours.grey), function() sendHold(id, "home") end)
+    end
+    button(bx, y + row, "[Deliver]", "deliver" .. id, c(colours.green, colours.grey), function() sendAction(id, "deliver") end)
+  end
+  if small then
+    line(2, ("Cargo %d  Trips %d"):format(msg.cargo or 0, msg.trips or 0))
+    line(3, "")
+    buttonsAt(3)
+    return
+  end
+  line(2, (msg.cargo or 0) > 0 and ("Cargo %d %s"):format(msg.cargo, cargoName) or "Cargo empty")
+  line(3, spread("Fuel " .. short(msg.fuel), ("Trips %d"):format(msg.trips or 0), w))
+  line(4, ("Delivered %s fuel"):format(short(msg.delivered or 0)))
+  line(5, nextText, #stops > 0 and c(colours.lime, colours.white) or c(colours.lightGrey, colours.lightGrey))
+  line(6, msg.reply and ("> " .. msg.reply) or "", c(colours.lightGrey, colours.lightGrey))
+  line(7, "")
+  buttonsAt(7)
+end
+
 local function drawCard(x, y, w, id, now)
+  if turtles[id].msg.role == "courier" then return drawCourierCard(x, y, w, id, now, false) end
   local entry = turtles[id]
   local msg = entry.msg
   local ago = (now - entry.seen) / 1000
@@ -549,6 +605,7 @@ end
 -- Compact card (4 rows) for small screens.
 local CARD_HEIGHT_SMALL = 4
 local function drawCardSmall(x, y, w, id, now)
+  if turtles[id].msg.role == "courier" then return drawCourierCard(x, y, w, id, now, true) end
   local entry = turtles[id]
   local msg = entry.msg
   local ago = (now - entry.seen) / 1000
@@ -769,8 +826,16 @@ local function drawFuel(w, h, now)
       elseif info.rate == 0 then share = share + info.fuel / users end
       text(x0, y, fit(("%d %d %d: %s fuel"):format(info.x, info.y, info.z, info.fuel > 0 and short(info.fuel) or "empty"), w - x0),
         info.fuel == 0 and c(colours.red, colours.white) or colours.white)
-      text(x0 + 1, y + 1, fit((compact and "%d turtle%s %s, %s ago" or "%d turtle%s, %s, seen %s ago"):format(users, users > 1 and "s" or "", lasts, hm((now - info.at) / 1000)), w - x0 - 1),
-        c(colours.lightGrey, colours.lightGrey))
+      local coming = false
+      for _, e in pairs(turtles) do
+        if e.msg.role == "courier" and type(e.msg.plan) == "table" then
+          for _, stop in ipairs(e.msg.plan) do
+            if stop.x == info.x and stop.y == info.y and stop.z == info.z then coming = true end
+          end
+        end
+      end
+      text(x0 + 1, y + 1, fit(coming and "the courier is on its way" or (compact and "%d turtle%s %s, %s ago" or "%d turtle%s, %s, seen %s ago"):format(users, users > 1 and "s" or "", lasts, hm((now - info.at) / 1000)), w - x0 - 1),
+        coming and c(colours.lime, colours.white) or c(colours.lightGrey, colours.lightGrey))
       y = y + 2
     end
   end
@@ -1344,7 +1409,9 @@ local function offerUpdate(now)
   if not m or m.version ~= VERSION or VERSION == 0 then return end
   local needed = false
   for _, e in pairs(turtles) do
-    if not isOffline(e, now) and not isParked(e) and (e.msg.version or 0) < VERSION then needed = true end
+    -- also finished turtles that still announce themselves (heard lately)
+    local listening = isParked(e) and (now - e.seen) < 60000 or (not isParked(e) and not isOffline(e, now))
+    if listening and (e.msg.version or 0) < VERSION then needed = true end
   end
   if keeperInfo and keeperOnline(now) and (keeperInfo.version or 0) < VERSION then needed = true end
   for _, hub in pairs(otherHubs) do

@@ -119,6 +119,7 @@ do
 end
 local PROTO   = 2
 local UPDATER = "/minerupdate.lua"
+local FINISHED_FILE = "/.gpsminer_finished" -- last status of a finished turtle (kept over an update)
 local UPDATE_PROTOCOL = "gpsminer_update" -- update requests from minerhub (never changes)
 
 local PROTOCOL      = "gpsminer"       -- status messages (minerhub)
@@ -174,7 +175,7 @@ if command == "help" or command == "-h" or command == "--help" then
   print("Read the top of gpsminer.lua for details.")
   return
 end
-if command ~= "start" and command ~= "resume" and command ~= "reset" then
+if command ~= "start" and command ~= "resume" and command ~= "reset" and command ~= "finished" then
   error("Unknown command. Try: gpsminer help", 0)
 end
 
@@ -1583,7 +1584,7 @@ end
 
 -- Downloads (from minerhub, else GitHub) and installs; restarts on success.
 -- Returns false if it failed.
-function F.installUpdate()
+function F.installUpdate(restartArg)
   local st = F.updateState
   local version, hub = st.want, st.hub
   st.want, st.busy = nil, true
@@ -1598,7 +1599,8 @@ function F.installUpdate()
     local done, why = U.update({ hub = hub, version = version,
       paths = { ["gpsminer.lua"] = "/" .. shell.getRunningProgram() } })
     if not done then error(why, 0) end
-    if not S then U.restartOnce("gpsminer") end -- with a job, the resume startup file restarts it
+    if restartArg then U.restartOnce("gpsminer", restartArg)
+    elseif not S then U.restartOnce("gpsminer") end -- with a job, the resume startup file restarts it
   end)
   st.busy = false
   if ok then
@@ -2370,7 +2372,15 @@ function F.statusMessage()
 end
 
 sendStatus = function()
-  if modem then pcall(rednet.broadcast, F.statusMessage(), PROTOCOL) end
+  if not modem then return end
+  if F.finishedMsg then
+    -- finished, restarted after an update: the saved last status
+    local msg = F.finishedMsg
+    msg.version, msg.proto, msg.update = VERSION, PROTO, F.updateState.text
+    pcall(rednet.broadcast, msg, PROTOCOL)
+    return
+  end
+  pcall(rednet.broadcast, F.statusMessage(), PROTOCOL)
 end
 
 broadcastArea = function()
@@ -3143,13 +3153,62 @@ function F.finish(ok, err)
   for i = math.max(1, #logLines - H + 4), #logLines do realPrint(logLines[i]) end
   if ANNOUNCE_WHEN_DONE and modem then
     -- the status messages go on (F.reporter), so a hub that was off or out of
-    -- range (a pocket computer) still learns where this turtle is
+    -- range (a pocket computer) still learns where this turtle is. An update
+    -- offered by minerhub is installed; afterwards "gpsminer finished" goes on
+    -- announcing the saved last status.
+    local f = fs.open(FINISHED_FILE, "w")
+    if f then f.write(textutils.serialize(F.statusMessage())) f.close() end
     if term.isColour() then term.setTextColour(colours.yellow) end
     realPrint("Minerhub still sees this turtle.")
     realPrint("Press any key to end the program.")
     term.setTextColour(colours.white)
-    os.pullEvent("key")
+    F.waitFinished()
   end
+end
+
+-- Waits for a key; installs an update minerhub offers meanwhile.
+function F.waitFinished()
+  local timer = os.startTimer(1)
+  while true do
+    local event, p1 = os.pullEvent()
+    if event == "key" then
+      if fs.exists(FINISHED_FILE) then fs.delete(FINISHED_FILE) end
+      return
+    elseif event == "timer" and p1 == timer then
+      if F.updateState.want then F.installUpdate("finished") end
+      timer = os.startTimer(1)
+    end
+  end
+end
+
+-- "gpsminer finished": after an update of a finished turtle. Announces the
+-- saved last status until a key is pressed.
+function F.finishedMode()
+  local f = fs.exists(FINISHED_FILE) and fs.open(FINISHED_FILE, "r")
+  local msg = f and textutils.unserialize(f.readAll())
+  if f then f.close() end
+  if type(msg) ~= "table" or not msg.label then return false end
+  F.finishedMsg = msg
+  workScreen = false
+  term.clear()
+  term.setCursorPos(1, 1)
+  realPrint(("Finished: %s (version %d)."):format(tostring(msg.status), VERSION))
+  realPrint("Minerhub still sees this turtle.")
+  realPrint("Press any key to end the program.")
+  local function announce()
+    while true do
+      sendStatus()
+      sleep(STATUS_INTERVAL)
+    end
+  end
+  local function updates()
+    while true do
+      local _, sender, m, protocol = os.pullEvent("rednet_message")
+      if protocol == UPDATE_PROTOCOL and type(m) == "table" and m.type == "update" then F.onUpdateRequest(sender, m.version) end
+    end
+  end
+  parallel.waitForAny(announce, updates, F.waitFinished)
+  return true
 end
 
 function F.job()
@@ -3191,6 +3250,12 @@ modem = peripheral.find("modem", function(_, m) return m.isWireless() end)
 if modem then rednet.open(peripheral.getName(modem)) end
 math.randomseed(os.epoch("utc") + ID)
 
+if command == "finished" then
+  if F.finishedMode() then return end
+  command = "start"
+elseif fs.exists(FINISHED_FILE) then
+  fs.delete(FINISHED_FILE) -- a new start: no longer the finished turtle
+end
 if command == "reset" then
   F.job()
 else

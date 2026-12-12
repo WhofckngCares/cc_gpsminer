@@ -3,8 +3,9 @@
 | File | Runs on |
 |---|---|
 | `gpsminer.lua` | every mining turtle |
-| `minerhub.lua` | base computer with a monitor |
+| `minerhub.lua` | base computer with a monitor, and/or an advanced pocket computer (wireless or ender modem upgrade) |
 | `chunkkeeper.lua` | command computer (optional, keeps chunks loaded) |
+| `fuelcourier.lua` | a turtle that brings fuel from a central chest to the miners' fuel chests (optional) |
 | `minerupdate.lua` | every computer and turtle (installs and updates the others) |
 | `manifest.lua` | GitHub only: the newest version number and the list of files |
 
@@ -18,6 +19,7 @@ minerupdate setup USER/REPO
 minerupdate install gpsminer       (on a mining turtle)
 minerupdate install minerhub       (on the hub computer)
 minerupdate install chunkkeeper    (on the command computer)
+minerupdate install fuelcourier    (on the fuel courier turtle)
 ```
 
 The hub and the keeper need a `startup.lua` that starts them, so they come
@@ -39,6 +41,10 @@ minerhub checks `manifest.lua` once an hour. It then shows **[Update v2]**.
 Press it, then **[Install version 2]** twice. The hub updates and restarts,
 then hands the files to the turtles and the keeper over the modem. Each
 turtle drives home, unloads, updates, restarts and continues its job.
+
+Several hubs (for example one at the base and one on a pocket computer)
+can run at the same time. Pressing [Update] on one of them is enough: it
+also updates the other hubs.
 
 Other commands: `minerupdate` (show versions), `minerupdate update`,
 `minerupdate rollback` (back to the version before the last update).

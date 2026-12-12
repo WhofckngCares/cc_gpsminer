@@ -5,7 +5,7 @@
   The repository holds the programs and a file "manifest.lua" like this:
       return {
         version = 2,
-        files = { "gpsminer.lua", "minerhub.lua", "chunkkeeper.lua", "minerupdate.lua" },
+        files = { "gpsminer.lua", "minerhub.lua", "chunkkeeper.lua", "fuelcourier.lua", "minerupdate.lua" },
       }
   Every version is a release (git tag) named "v" .. version, e.g. "v2".
   The files are downloaded from that tag, so all files of one version always
@@ -17,6 +17,7 @@
     minerupdate install gpsminer             on the mining turtles
     minerupdate install minerhub             on the hub computer
     minerupdate install chunkkeeper          on the command computer
+    minerupdate install fuelcourier          on the fuel courier turtle
 
   COMMANDS
     minerupdate              show the installed and the newest version
@@ -44,7 +45,7 @@ local CONFIG_FILE     = "/minerupdate.cfg"
 local UPDATE_PROTOCOL = "gpsminer_update"
 local SELF            = "minerupdate.lua"
 local HUB_TIMEOUT     = 5   -- seconds to wait for an answer of minerhub
-local PROGRAMS        = { gpsminer = true, minerhub = true, chunkkeeper = true }
+local PROGRAMS        = { gpsminer = true, minerhub = true, chunkkeeper = true, fuelcourier = true }
 
 ------------------------------------------------------------------ files
 function M.read(path)
@@ -332,7 +333,7 @@ elseif command == "update" or command == "install" then
   if command == "install" then
     local name = args[2] and args[2]:gsub("%.lua$", "")
     if not name or not PROGRAMS[name] then
-      say("Usage: minerupdate install gpsminer|minerhub|chunkkeeper", colours.red)
+      say("Usage: minerupdate install gpsminer|minerhub|chunkkeeper|fuelcourier", colours.red)
       return
     end
     extra = { [name .. ".lua"] = true }
