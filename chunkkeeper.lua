@@ -59,7 +59,7 @@ do
   local f = fs.exists("/.minerupdate/version") and fs.open("/.minerupdate/version", "r")
   if f then VERSION = tonumber(f.readAll()) or 0 f.close() end
 end
-local updateOffer, updateFailed = nil, {} -- { version, hub } offered by minerhub
+local updateOffer, updateFailed = nil, {} -- { version, hub, exact } offered by minerhub
 
 if not commands then
   error("chunkkeeper has to run on a command computer.", 0)
@@ -347,6 +347,15 @@ log("Keeping my own chunk " .. myKey .. " loaded")
 -- coroutine, and a separate one wakes the worker every 10 seconds.
 local inbox = {}
 
+
+-- The minerupdate library (nil if not installed).
+local function updater()
+  if not fs.exists(UPDATER) then return nil end
+  local ok, U = pcall(function() return loadfile(UPDATER)("lib") end)
+  if ok and type(U) == "table" and U.block then return U end
+  return nil
+end
+
 local function listen()
   while true do
     local _, sender, msg, protocol = os.pullEvent("rednet_message")
@@ -356,8 +365,22 @@ local function listen()
     elseif protocol == UPDATE_PROTOCOL and type(msg) == "table" and msg.type == "update"
         and type(msg.version) == "number" and msg.version > VERSION and fs.exists(UPDATER)
         and not (updateFailed[msg.version] and now() - updateFailed[msg.version] < 600000) then
-      updateOffer = { version = msg.version, hub = sender }
-      os.queueEvent("chunkkeeper_work")
+      local U = updater()
+      if U and not U.isBlocked(msg.version) then
+        updateOffer = { version = msg.version, hub = sender }
+        os.queueEvent("chunkkeeper_work")
+      end
+    elseif protocol == UPDATE_PROTOCOL and type(msg) == "table" and msg.type == "rollback" and type(msg.to) == "number" then
+      -- minerhub rolled a version back: block it, go back to msg.to
+      local U = updater()
+      if U then
+        U.block(msg.block)
+        if (VERSION > msg.to or U.isBlocked(VERSION)) and not U.isBlocked(msg.to)
+            and not (updateFailed[msg.to] and now() - updateFailed[msg.to] < 600000) then
+          updateOffer = { version = msg.to, hub = sender, exact = true }
+          os.queueEvent("chunkkeeper_work")
+        end
+      end
     end
   end
 end
@@ -402,7 +425,9 @@ local function worker()
       for id in pairs(data.included) do whole[#whole + 1] = id end
       local recent = {}
       for i = math.max(1, #logLines - 3), #logLines do recent[#recent + 1] = logLines[i] end
+      local U = updater()
       rednet.broadcast({ type = "keeper", loaded = count(data.owned), max = MAX_LOADED, version = VERSION,
+        rolledBack = U and U.rollbackNote() or nil,
         turtles = count(data.turtles), perTurtle = perTurtle, whole = whole, log = recent }, LOAD_PROTOCOL)
     end
     if updateOffer and #inbox == 0 then
@@ -413,7 +438,7 @@ local function worker()
       draw()
       local ok, err = pcall(function()
         local U = loadfile(UPDATER)("lib")
-        local done, why = U.update({ hub = offer.hub, version = offer.version,
+        local done, why = U.update({ hub = offer.hub, version = offer.version, exact = offer.exact,
           paths = { ["chunkkeeper.lua"] = "/" .. shell.getRunningProgram() } })
         if not done then error(why, 0) end
         U.restartOnce("chunkkeeper")
@@ -431,4 +456,17 @@ local function worker()
   end
 end
 
-parallel.waitForAny(listen, ticker, worker)
+local ok, err = pcall(parallel.waitForAny, listen, ticker, worker)
+if not ok and err ~= "Terminated" then
+  -- shortly after an update: start once more, after a second crash go back
+  local U = updater()
+  local action = U and U.afterCrash("chunkkeeper", err)
+  if action then
+    print(tostring(err))
+    print(action == "retry" and "Crashed after an update - restarting once ..." or "Crashed again - going back to the version before ...")
+    U.restartOnce("chunkkeeper")
+    sleep(3)
+    os.reboot()
+  end
+end
+if not ok then error(err, 0) end

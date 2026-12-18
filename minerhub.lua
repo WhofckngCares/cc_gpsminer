@@ -41,6 +41,13 @@
     Fuel: the cards show fuel (with the fuel items it carries) and about
     how much work time it lasts; [More] -> [Fuel] shows the fuel use per hour
     and the fuel chests (a chest that several turtles share counts once).
+    Estimates: once a chunk is finished, the turtles and the hub estimate
+    the rest of the area from it (neighbouring chunks are usually about as
+    high): the time left (cards, area list, area page), the fuel still
+    needed compared with the fuel the turtles carry and the fuel chests hold,
+    and how long the chests last. [Heights] on an area's map shows how high
+    each chunk is (~ = estimated). The turtles take that much fuel along.
+    A turtle that makes no progress for STUCK_MINUTES turns red and rings.
     [Find] (a turtle's settings, finished cards) shows where a turtle is
     from where you stand (GPS): distance, directions, a small radar map and,
     once you walk a few steps, which way to turn.
@@ -51,6 +58,12 @@
     [Update vN]: press it twice and the hub updates itself, restarts, and
     then updates the other hubs, the turtles and the chunkkeeper over the
     modem.
+    If a new version has a bug: [vN] -> [Roll back all to vM] (press twice).
+    The hub goes back to the version before, blocks the bad one and brings
+    all hubs, turtles, the keeper and the courier back to that version. A
+    blocked version is never installed again; release the fix with a higher
+    number. A program that crashes twice soon after an update rolls itself
+    back; the hub shows that on the update page.
 ]]
 
 local PROTOCOL      = "gpsminer"
@@ -67,6 +80,9 @@ local AUTOSTART     = true        -- start minerhub again after a restart (/star
 local UPDATE_CHECK_MINUTES = 60   -- how often to look for a new version on GitHub
 local AUTO_UPDATE   = false       -- true: install a new version without pressing [Update]
 local ROLLOUT_EVERY = 30          -- seconds between update offers to old turtles
+local STUCK_MINUTES = 10          -- a working turtle without progress this long: alarm
+local ALARM_REPEAT_MINUTES = 15   -- ring again while a turtle needs help (0 = only once)
+local FUEL_WARN_HOURS = 1         -- warn when the fuel chests of an area last less than this
 local UPDATE_PROTOCOL = "gpsminer_update"
 local UPDATER       = "/minerupdate.lua"
 local PROTO         = 2           -- message format, the same as in gpsminer
@@ -99,6 +115,7 @@ end
 
 local turtles = {} -- id -> { msg, seen, request, action, alarmed, wasOffline }
 local updateInfo = { lastOffer = 0, lastHello = 0, failed = {} } -- newest, checked, error, busy
+local lastFuelWarn, lastAlarm = {}, nil -- areas whose fuel chests run low; when the alarm last rang
 local otherHubs = {} -- id -> { version, label, seen }: other minerhubs (they update each other)
 -- Cards of finished turtles removed with [x]: id -> time. A finished turtle
 -- that still announces itself (or another hub) does not bring the card back.
@@ -202,6 +219,69 @@ end
 -- Edited at the same time by two hubs (neither outline contains the other):
 -- the box around both, so no chunk ever leaves the area. Chunks whose part
 -- changed are dug again. Same rules as in gpsminer.
+-- Estimates the work left in an area from its finished chunks: each
+-- finished chunk carries st = { f = fuel, t = seconds of work, top = highest
+-- dug block, e = empty layers dug above it, cols = columns }. Neighbouring
+-- chunks are mostly about as high, so the height of an open chunk is taken
+-- from the finished chunks near it (the nearer, the more it counts); fuel
+-- and time per column and layer from all of them. Returns nil until a chunk
+-- with statistics is finished, else { fuel, secs, rel (uncertainty, 0.1 =
+-- +-10%), samples, chunks = { key -> { fuel, secs, top } }, avgFuel, avgSecs }.
+local function estimateArea(a)
+  if type(a) ~= "table" or type(a.chunks) ~= "table" or type(a.floor) ~= "number" then return nil end
+  local function colsOf(key)
+    local kx, kz = key:match("^(-?%d+),(-?%d+)$")
+    if not kx then return 0 end
+    local part = chunkPart(a, tonumber(kx), tonumber(kz))
+    local x1, x2, z1, z2 = part:match("^(-?%d+):(-?%d+):(-?%d+):(-?%d+)$")
+    if not x1 then return 0 end
+    return (tonumber(x2) - tonumber(x1) + 1) * (tonumber(z2) - tonumber(z1) + 1)
+  end
+  local samples, sumF, sumT, sumU, sumE = {}, 0, 0, 0, 0
+  for key, rec in pairs(a.chunks) do
+    local st = rec.s == "done" and type(rec.st) == "table" and rec.st
+    if st and type(st.f) == "number" and type(st.t) == "number" and type(st.top) == "number" and (st.cols or 0) > 0 then
+      local cx, cz = key:match("^(-?%d+),(-?%d+)$")
+      local units = st.cols * math.max(1, st.top - a.floor + 1 + (st.e or 6))
+      samples[#samples + 1] = { cx = tonumber(cx), cz = tonumber(cz), top = st.top }
+      sumF, sumT, sumU, sumE = sumF + st.f, sumT + st.t, sumU + units, sumE + (st.e or 6)
+    end
+  end
+  if #samples == 0 or sumU <= 0 then return nil end
+  local rateF, rateT, empty = sumF / sumU, sumT / sumU, sumE / #samples
+  local out = { fuel = 0, secs = 0, samples = #samples, chunks = {}, open = 0,
+    rel = math.max(0.1, math.min(0.6, 0.6 / math.sqrt(#samples))) }
+  local totalU = 0
+  for key, rec in pairs(a.chunks) do
+    if rec.s ~= "done" then
+      local cx, cz = key:match("^(-?%d+),(-?%d+)$")
+      cx, cz = tonumber(cx), tonumber(cz)
+      local wsum, tsum = 0, 0
+      for _, smp in ipairs(samples) do
+        local d2 = (smp.cx - cx) ^ 2 + (smp.cz - cz) ^ 2
+        local w = 1 / math.max(d2, 0.5) ^ 1.5
+        wsum, tsum = wsum + w, tsum + w * smp.top
+      end
+      local top = tsum / wsum
+      local layers = top - a.floor + 1 + empty
+      if rec.stage == "sweep" or rec.stage == "torch" then
+        layers = 2 -- only the floor and the torches are left
+      elseif type(rec.y) == "number" then
+        -- dug up to the pass below rec.y; a chunk higher than expected
+        -- still has at least its empty layers to go
+        layers = math.max(layers - (rec.y - 1 - a.floor), empty / 2 + 2)
+      end
+      local units = colsOf(key) * layers
+      totalU = totalU + units
+      local c = { fuel = units * rateF, secs = units * rateT, top = math.floor(top + 0.5) }
+      out.chunks[key] = c
+      out.fuel, out.secs, out.open = out.fuel + c.fuel, out.secs + c.secs, out.open + 1
+    end
+  end
+  out.avgFuel, out.avgSecs = sumF / #samples, sumT / #samples
+  return out
+end
+
 local function adoptGeometry(mine, other)
   if (other.gv or 0) <= (mine.gv or 0) then return false end
   if type(other.x1) ~= "number" or type(other.x2) ~= "number" or type(other.z1) ~= "number" or type(other.z2) ~= "number" then return false end
@@ -465,14 +545,23 @@ local function statusColour(msg, offline)
   return c(colours.lime, colours.white)
 end
 
-local function bar(x, y, w, fraction)
+local function bar(x, y, w, fraction, suffix)
   local percent = math.floor(fraction * 100 + 0.5)
-  local label = (" %d%%"):format(percent)
+  local label = (" %d%%"):format(percent) .. (suffix or "")
   local barWidth = w - #label
   local filled = math.floor(barWidth * fraction + 0.5)
   text(x, y, (" "):rep(filled), colours.white, c(colours.green, colours.lightGrey))
   text(x + filled, y, (" "):rep(barWidth - filled), colours.white, c(colours.grey, colours.grey))
   text(x + barWidth, y, label)
+end
+
+local areaSummary -- set below (needs the fuel chests)
+
+-- Like "3h10", or a range "2h40-3h40" while the estimate is rough.
+local function etaText(secs, rel)
+  if not secs then return "?" end
+  if rel and rel >= 0.2 then return hm(secs * (1 - rel)) .. "-" .. hm(secs * (1 + rel)) end
+  return hm(secs)
 end
 
 -- The keeper counts as online if it reported within the last minute.
@@ -550,7 +639,7 @@ local function drawCard(x, y, w, id, now)
   local function line(row, s, fg, bg) text(x, y + row, fit(s, w), fg, bg) end
 
   local titleBg = c(colours.blue, colours.grey)
-  if msg.alert and not offline then titleBg = c(colours.red, colours.grey) end
+  if (msg.alert or entry.stuck) and not offline then titleBg = c(colours.red, colours.grey) end
   local title = " " .. msg.label
   if (msg.version or 0) ~= VERSION then title = title .. " v" .. tostring(msg.version or 0) end
   line(0, title, colours.white, titleBg)
@@ -566,7 +655,9 @@ local function drawCard(x, y, w, id, now)
   if msg.finishing then statusText = statusText .. " (finishing chunk)" end
   if offline then statusText = ("OFFLINE %s (%s)"):format(duration(ago * 1000), msg.status) end
   if msg.proto ~= PROTO and not offline then statusText = "OTHER VERSION - update it: " .. msg.status end
-  text(x, y + 1, marquee(statusText, w), (msg.proto ~= PROTO and not offline) and c(colours.yellow, colours.white) or statusColour(msg, offline))
+  if entry.stuck and not offline then statusText = ("NO PROGRESS %s: %s"):format(hm((now - entry.progressAt) / 1000), msg.status) end
+  text(x, y + 1, marquee(statusText, w), entry.stuck and not offline and c(colours.red, colours.white)
+    or (msg.proto ~= PROTO and not offline) and c(colours.yellow, colours.white) or statusColour(msg, offline))
   for row = 2, 7 do line(row, "") end
 
   if msg.phase == "idle" then
@@ -590,7 +681,9 @@ local function drawCard(x, y, w, id, now)
   line(4, spread(fuelText(msg), ("T%d Inv %d"):format(msg.torches or 0, msg.slots or 0), w),
     fuelLow and c(colours.red, colours.white) or colours.white)
   line(5, spread("Time " .. duration(elapsed), short((msg.mined or 0) / hours) .. "/h", w))
-  bar(x, y + 6, w, (msg.chunks or 0) > 0 and (msg.chunksDone or 0) / msg.chunks or 0)
+  local sum = msg.areaId and areaSummary(msg.areaId, now)
+  bar(x, y + 6, w, (msg.chunks or 0) > 0 and (msg.chunksDone or 0) / msg.chunks or 0,
+    sum and sum.eta and (" ~" .. hm(sum.eta)) or nil)
 
   if msg.phase == "done" or msg.phase == "left" then
     -- finished: show where the turtle stands
@@ -628,10 +721,11 @@ local function drawCardSmall(x, y, w, id, now)
   local offline = isOffline(entry, now)
   local function line(row, s, fg, bg) text(x, y + row, fit(s, w), fg, bg) end
   local titleBg = c(colours.blue, colours.grey)
-  if msg.alert and not offline then titleBg = c(colours.red, colours.grey) end
+  if (msg.alert or entry.stuck) and not offline then titleBg = c(colours.red, colours.grey) end
   local title = " " .. msg.label
   if (msg.version or 0) ~= VERSION then title = title .. " v" .. tostring(msg.version or 0) end
-  local right = msg.chunks and ("%d/%d "):format(msg.chunksDone or 0, msg.chunks) or ""
+  local sum = msg.areaId and not isParked(entry) and areaSummary(msg.areaId, now)
+  local right = msg.chunks and ("%d/%d%s "):format(msg.chunksDone or 0, msg.chunks, sum and sum.eta and (" ~" .. hm(sum.eta)) or "") or ""
   line(0, spread(title, right .. "   ", w), colours.white, titleBg)
   local xKey = "x" .. id
   local confirming = confirm[xKey] and os.epoch("utc") < confirm[xKey]
@@ -643,7 +737,9 @@ local function drawCardSmall(x, y, w, id, now)
   local statusText = msg.status
   if offline then statusText = ("OFFLINE %s"):format(duration(ago * 1000)) end
   if msg.proto ~= PROTO and not offline then statusText = "OTHER VERSION: " .. msg.status end
-  text(x, y + 1, marquee(statusText, w), (msg.proto ~= PROTO and not offline) and c(colours.yellow, colours.white) or statusColour(msg, offline))
+  if entry.stuck and not offline then statusText = ("NO PROGRESS %s: %s"):format(hm((now - entry.progressAt) / 1000), msg.status) end
+  text(x, y + 1, marquee(statusText, w), entry.stuck and not offline and c(colours.red, colours.white)
+    or (msg.proto ~= PROTO and not offline) and c(colours.yellow, colours.white) or statusColour(msg, offline))
   line(2, "")
   line(3, "")
   if msg.phase == "idle" then
@@ -696,6 +792,7 @@ local function drawMainSmall(w, h, now, ids, online)
     button(bx, 1, ("[v%d]"):format(VERSION), "update", c(colours.grey, colours.grey), function() view = { name = "update" } end)
   end
   local info = ("%d/%d online"):format(online, #ids)
+  if next(lastFuelWarn) then info = "FUEL LOW  " .. info end
   if keeperInfo then
     info = info .. (keeperOnline(now) and ("  Keeper %d/%d"):format(keeperInfo.loaded or 0, keeperInfo.max or 0) or "  Keeper OFFLINE")
   end
@@ -750,6 +847,9 @@ local function drawMain(w, h, now)
       parts[#parts + 1] = { "Keeper OFFLINE", colours.white, c(colours.red, colours.grey) }
     end
   end
+  for aid in pairs(lastFuelWarn) do
+    if areas[aid] then parts[#parts + 1] = { "Fuel low: " .. areas[aid].name, colours.white, c(colours.red, colours.grey) } end
+  end
   parts[#parts + 1] = { ("%d/%d online"):format(online, #ids), colours.white, c(colours.grey, colours.grey) }
   local x = w + 1
   for i = #parts, 1, -1 do
@@ -802,6 +902,60 @@ local function fuelChests(now)
   return chests
 end
 
+-- Fuel per item, to show the fuel needed as items.
+local FUEL_VALUES = { ["minecraft:coal"] = 80, ["minecraft:charcoal"] = 80, ["minecraft:coal_block"] = 800,
+  ["minecraft:lava_bucket"] = 1000, ["minecraft:blaze_rod"] = 120, ["minecraft:dried_kelp_block"] = 200 }
+
+-- Estimate and fuel of one area (cached for a few seconds): eta (seconds
+-- until done with the turtles working now), rel, fuel (still needed),
+-- carried (by its turtles), chests (in their fuel chests), rate (fuel per
+-- hour), chestHours, fuelName, workers, est.
+local summaryCache = {}
+areaSummary = function(aid, now)
+  local cached = summaryCache[aid]
+  if cached and now - cached.at < 5000 then return cached.sum end
+  local a = areas[aid]
+  local sum = { carried = 0, chests = 0, rate = 0, workers = 0 }
+  local est = a and estimateArea(a)
+  sum.est = est
+  local all = fuelChests(now)
+  local seen, names = {}, {}
+  for _, e in pairs(turtles) do
+    local msg = e.msg
+    if msg.areaId == aid and msg.role ~= "courier" and not isParked(e) and not isOffline(e, now) then
+      sum.workers = sum.workers + 1
+      sum.carried = sum.carried + (fuelTotal(msg) or 0)
+      sum.rate = sum.rate + (msg.fuelRate or 0)
+      if msg.fuelName then names[msg.fuelName] = (names[msg.fuelName] or 0) + 1 end
+      for _, ch in ipairs(type(msg.fuelChests) == "table" and msg.fuelChests or {}) do
+        local key = tostring(ch.x) .. "," .. tostring(ch.y) .. "," .. tostring(ch.z)
+        if all[key] and not seen[key] then seen[key] = true sum.chests = sum.chests + (all[key].fuel or 0) end
+      end
+    end
+  end
+  local best = 0
+  for name, n in pairs(names) do if n > best then sum.fuelName, best = name, n end end
+  if est then
+    sum.fuel, sum.rel = est.fuel, est.rel
+    if sum.workers > 0 then sum.eta = est.secs / sum.workers end
+  end
+  if sum.rate > 0 then sum.chestHours = sum.chests / sum.rate end
+  summaryCache[aid] = { at = now, sum = sum }
+  return sum
+end
+
+-- "25k (~210 blaze rods)"
+local function fuelAmount(fuel, name, small)
+  local text = short(fuel)
+  local value = name and FUEL_VALUES[name]
+  if value then
+    local item = name:gsub("^minecraft:", ""):gsub("_", " ")
+    if small then return text .. (" ~%d %s"):format(math.ceil(fuel / value), item) end
+    text = text .. (" (~%d %ss)"):format(math.ceil(fuel / value), item)
+  end
+  return text
+end
+
 local function drawFuel(w, h, now)
   local entry = turtles[view.id]
   if not entry then view = { name = "main" } return end
@@ -824,9 +978,19 @@ local function drawFuel(w, h, now)
   end
   local left = fuelLeft(msg)
   row(7, "Lasts", left and ("~" .. hm(left) .. " of work") or "-", left and left < 1800 and c(colours.red, colours.white) or colours.white)
+  -- why it went home, and how much fuel it takes along
+  local trips = {}
+  local words = { fuel = "fuel", full = "full", update = "update", called = "called" }
+  for _, k in ipairs({ "fuel", "full", "update", "called" }) do
+    local n = type(msg.tripsBy) == "table" and msg.tripsBy[k]
+    if n and n > 0 then trips[#trips + 1] = words[k] .. " " .. n end
+  end
+  text(x0, 8, fit((compact and "Trips: %s" or "Trips home: %s"):format(#trips > 0 and table.concat(trips, ", ") or "none")
+    .. (msg.fuelTarget and ((compact and ", takes %s" or "; takes %s along") ):format(short(msg.fuelTarget)) or ""), w - x0),
+    c(colours.lightGrey, colours.lightGrey))
   -- the fuel chests at its home, shared ones counted once
   local all = fuelChests(now)
-  local share, y = 0, 9
+  local share, y = 0, 10
   text(x0, y, compact and "Fuel chests (last visit):" or "Fuel chests (seen at its last visit home):")
   y = y + 1
   local mine = type(msg.fuelChests) == "table" and msg.fuelChests or {}
@@ -940,14 +1104,16 @@ local function drawAreas(w, h, now)
       if e.msg.areaId == aid and not isOffline(e, now) then workers = workers + 1 end
     end
     button(w - 6, y, "[Map]", "map" .. aid, c(colours.blue, colours.grey), function() view = { name = "area", id = aid } end)
+    local sum = areaSummary(aid, now)
+    local left = (done < total and sum.eta) and (compact and (" ~" .. hm(sum.eta)) or (", ~" .. etaText(sum.eta, sum.rel) .. " left")) or ""
     if compact then
       if y + 2 > h then break end
       text(1, y, fit(a.name, w - 8))
-      text(1, y + 1, fit(("%d/%d chunks, %d turtle(s)"):format(done, total, workers), w), c(colours.lightGrey, colours.lightGrey))
+      text(1, y + 1, fit(("%d/%d chunks, %d trt%s"):format(done, total, workers, left), w), c(colours.lightGrey, colours.lightGrey))
       text(1, y + 2, fit(("x %d..%d z %d..%d"):format(a.x1, a.x2, a.z1, a.z2), w), c(colours.lightGrey, colours.lightGrey))
       y = y + 4
     else
-      text(2, y, fit(("%s  %d/%d chunks, %d turtle(s)"):format(a.name, done, total, workers), w - 9))
+      text(2, y, fit(("%s  %d/%d chunks, %d turtle(s)%s"):format(a.name, done, total, workers, left), w - 9))
       text(2, y + 1, fit(("x %d..%d  z %d..%d  from y %d"):format(a.x1, a.x2, a.z1, a.z2, a.floor), w - 2),
         c(colours.lightGrey, colours.lightGrey))
       y = y + 3
@@ -963,6 +1129,7 @@ local function drawArea(w, h, now)
   if not a then view = { name = "areas" } return drawAreas(w, h, now) end
   local total, done = countChunks(a)
   header(w, (compact and "%s %d/%d" or "%s  %d/%d chunks done"):format(fit(a.name, compact and 12 or 40), done, total), true)
+  local sum = areaSummary(view.id, now)
 
   -- one letter per turtle that owns a chunk here
   local owners, letters = {}, {}
@@ -976,6 +1143,7 @@ local function drawArea(w, h, now)
   local cz1, cz2 = math.floor(a.z1 / 16), math.floor(a.z2 / 16)
   local nx, nz = cx2 - cx1 + 1, cz2 - cz1 + 1
   local cell = (nx * 3 <= w - 2) and 3 or ((nx * 2 <= w - 2) and 2 or 1)
+  if view.heights and nx * 4 <= w - 2 then cell = 4 end -- room for "~123"
   local maxRows = h - (compact and 10 or 8)
   local loading = ""
   if keeperInfo and keeperOnline(now) then
@@ -985,14 +1153,23 @@ local function drawArea(w, h, now)
     end
   end
   if compact then loading = loading:gsub(" Loaded: only what turtles need%.", " Loaded: needed"):gsub(" Loaded: whole area%.", " Loaded: all") end
-  text(2, 2, fit((compact and "N up " or "North is up. ") .. (cell == 1 and "" or (compact and "##done ..free" or "## done  .. free.")) .. loading, w - 2), c(colours.lightGrey, colours.lightGrey))
+  local legend = cell == 1 and "" or (compact and "##done ..free" or "## done  .. free.")
+  if view.heights then legend = compact and "layers, ~=guess" or "Layers per chunk (~ = estimated)." end
+  text(2, 2, fit((compact and "N up " or "North is up. ") .. legend .. loading, w - 2), c(colours.lightGrey, colours.lightGrey))
   for row = 0, math.min(nz, maxRows) - 1 do
     for col = 0, nx - 1 do
       if 2 + col * cell + cell - 1 <= w then
-        local rec = a.chunks[(cx1 + col) .. "," .. (cz1 + row)]
+        local key = (cx1 + col) .. "," .. (cz1 + row)
+        local rec = a.chunks[key]
         local s, fg, bg = (".."):rep(2):sub(1, cell), colours.white, c(colours.grey, colours.grey)
         if rec and rec.s == "done" then
           s, bg = ("##"):rep(2):sub(1, cell), c(colours.green, colours.lightGrey)
+          if view.heights and type(rec.st) == "table" and rec.st.top then s = fit(tostring(rec.st.top - a.floor + 1), cell) end
+        elseif view.heights and rec and sum.est and sum.est.chunks[key] then
+          -- estimated height (layers above the floor)
+          local layers = sum.est.chunks[key].top - a.floor + 1
+          s, fg = fit((cell >= 3 and "~" or "") .. tostring(layers), cell), c(colours.lightGrey, colours.lightGrey)
+          if rec.s == "claimed" then bg = c(colours.orange, colours.grey) end
         elseif rec and rec.s == "claimed" then
           local entry = turtles[rec.o]
           local index = 0
@@ -1021,6 +1198,34 @@ local function drawArea(w, h, now)
   end
   y = y + (compact and 1 or 2)
 
+  -- the estimate: time and fuel left
+  local grey, red = c(colours.lightGrey, colours.lightGrey), c(colours.red, colours.white)
+  if done < total then
+    if not sum.est then
+      text(2, y, fit(compact and "Estimate after the 1st chunk" or "Time and fuel left: shown when the first chunk is finished.", w - 2), grey)
+      y = y + 1
+    else
+      local who = sum.workers == 1 and "1 turtle" or (sum.workers .. " turtles")
+      text(2, y, fit(sum.eta and (compact and "Left ~%s, %s" or "Left: ~%s with %s"):format(etaText(sum.eta, sum.rel), who)
+        or "Left: no turtle working", w - 2))
+      y = y + 1
+      local have = sum.carried + sum.chests
+      text(2, y, fit((compact and "Need %s" or "Fuel still needed: %s"):format(fuelAmount(sum.fuel, sum.fuelName, compact)), w - 2),
+        have < sum.fuel and red or colours.white)
+      y = y + 1
+      text(2, y, fit(compact and ("Have %s (with chests)"):format(short(have))
+        or ("Have: %s (turtles %s, fuel chests %s)"):format(short(have), short(sum.carried), short(sum.chests)), w - 2),
+        have < sum.fuel and red or grey)
+      y = y + 1
+    end
+    if sum.chestHours then
+      text(2, y, fit((compact and "Chests last ~%s" or "Fuel chests last ~%s at the current use"):format(hm(sum.chestHours * 3600)), w - 2),
+        sum.chestHours < FUEL_WARN_HOURS and red or grey)
+      y = y + 1
+    end
+    y = y + (compact and 0 or 1)
+  end
+
   local members = {}
   for id, e in pairs(turtles) do if e.msg.areaId == view.id then members[#members + 1] = id end end
   local gap = compact and 0 or 1
@@ -1041,6 +1246,9 @@ local function drawArea(w, h, now)
     end) },
     { "[Edit area]", "edit", c(colours.blue, colours.grey), function()
       view = { name = "edit", id = view.id, grow = { n = 0, e = 0, s = 0, w = 0 }, newName = a.name, side = 1 }
+    end },
+    { view.heights and "[Map]" or "[Heights]", "heights", c(colours.cyan, colours.grey), function()
+      view.heights = not view.heights
     end },
   }) + gap
   if y <= h then
@@ -1387,8 +1595,32 @@ end
 ------------------------------------------------------------------ updates
 local function cachedNewer()
   local m = U and U.cachedManifest()
-  if m and m.version > VERSION then return m end
+  if m and m.version > VERSION and not U.isBlocked(m.version) then return m end
   return nil
+end
+
+-- Everyone on a newer or a blocked version gets this version again.
+local function rollbackMessage()
+  return { type = "rollback", to = VERSION, block = U.blockedList() }
+end
+
+-- Goes back to the version before (files kept from the last download, else
+-- from GitHub), blocks the current one and restarts. After the restart the
+-- hub brings everything else back too (offerUpdate). Runs in updateLoop.
+local function rollbackHub()
+  local target = U.previousVersion()
+  if not target then error("no earlier version known", 0) end
+  local bad = VERSION
+  local ok, err = U.cacheVersion(target)
+  if not ok then error(err, 0) end
+  local m = U.cachedManifest()
+  if not m or m.version ~= target then error("could not get version " .. target, 0) end
+  local contents = {}
+  for _, name in ipairs(m.files) do contents[name] = U.cached(name) end
+  local done, problem = U.install(m.version, contents, U.targets(m, { ["minerhub.lua"] = "/" .. shell.getRunningProgram() }))
+  if not done then error(problem, 0) end
+  U.block(bad)
+  U.restartOnce("minerhub")
 end
 
 -- Installs the downloaded version on the hub itself and restarts. After the
@@ -1409,6 +1641,7 @@ local function checkForUpdate()
   local m, err = U.fetchManifest()
   if not m then error(err, 0) end
   updateInfo.newest = m.version
+  if U.isBlocked(m.version) then return end -- a version rolled back: never again
   local cached = U.cachedManifest()
   if m.version >= VERSION and not (cached and cached.version == m.version) then
     local contents, problem = U.collect(m, m.files)
@@ -1423,20 +1656,24 @@ local function offerUpdate(now)
   if not U or now - updateInfo.lastOffer < ROLLOUT_EVERY * 1000 then return end
   local m = U.cachedManifest()
   if not m or m.version ~= VERSION or VERSION == 0 then return end
-  local needed = false
+  local needed, back = false, false
+  local function check(v)
+    v = v or 0
+    if v < VERSION then needed = true end
+    if v > VERSION or U.isBlocked(v) then back = true end
+  end
   for _, e in pairs(turtles) do
     -- also finished turtles that still announce themselves (heard lately)
     local listening = isParked(e) and (now - e.seen) < 60000 or (not isParked(e) and not isOffline(e, now))
-    if listening and (e.msg.version or 0) < VERSION then needed = true end
+    if listening then check(e.msg.version) end
   end
-  if keeperInfo and keeperOnline(now) and (keeperInfo.version or 0) < VERSION then needed = true end
+  if keeperInfo and keeperOnline(now) then check(keeperInfo.version) end
   for _, hub in pairs(otherHubs) do
-    if (now - hub.seen) / 1000 < 3 * ROLLOUT_EVERY and hub.version < VERSION then needed = true end
+    if (now - hub.seen) / 1000 < 3 * ROLLOUT_EVERY then check(hub.version) end
   end
-  if needed then
-    rednet.broadcast({ type = "update", version = VERSION }, UPDATE_PROTOCOL)
-    updateInfo.lastOffer = now
-  end
+  if needed then rednet.broadcast({ type = "update", version = VERSION }, UPDATE_PROTOCOL) end
+  if back and #U.blockedList() > 0 then rednet.broadcast(rollbackMessage(), UPDATE_PROTOCOL) end
+  if needed or back then updateInfo.lastOffer = now end
 end
 
 -- The finished cards this hub knows (and the removed ones), for other hubs:
@@ -1477,7 +1714,8 @@ end
 local function helloHubs(now)
   if now - updateInfo.lastHello < ROLLOUT_EVERY * 1000 then return end
   updateInfo.lastHello = now
-  rednet.broadcast({ type = "hub", version = VERSION, label = os.getComputerLabel() or ("Hub #" .. os.getComputerID()) }, UPDATE_PROTOCOL)
+  rednet.broadcast({ type = "hub", version = VERSION, label = os.getComputerLabel() or ("Hub #" .. os.getComputerID()),
+    blocked = U and U.blockedList() or nil }, UPDATE_PROTOCOL)
   updateInfo.helloCount = (updateInfo.helloCount or 0) + 1
   local cards = cardsMessage()
   if updateInfo.helloCount % 2 == 1 and (next(cards.parked) or next(cards.removed)) then
@@ -1490,6 +1728,8 @@ local function onUpdateMessage(sender, msg)
     local known = otherHubs[sender]
     local now = os.epoch("utc")
     otherHubs[sender] = { version = msg.version, label = tostring(msg.label or ("Hub #" .. sender)), seen = now }
+    -- versions another hub rolled back are blocked here too
+    if U and type(msg.blocked) == "table" and U.block(msg.blocked) then os.queueEvent("minerhub_redraw") end
     -- a hub that just started or was away (a pocket computer): tell it our
     -- version and our finished cards
     if not known or now - known.seen > 3 * ROLLOUT_EVERY * 1000 then
@@ -1499,7 +1739,16 @@ local function onUpdateMessage(sender, msg)
     return
   end
   if msg.type == "cards" then onCards(msg) return end
-  if msg.type == "update" and type(msg.version) == "number" and msg.version > VERSION and U and not updateInfo.busy then
+  if msg.type == "rollback" and U and type(msg.to) == "number" then
+    U.block(msg.block)
+    if (VERSION > msg.to or U.isBlocked(VERSION)) and not updateInfo.busy and not U.isBlocked(msg.to) then
+      local failedAt = updateInfo.failed[msg.to]
+      if not failedAt or os.epoch("utc") - failedAt > 600000 then os.queueEvent("minerhub_hubupdate", sender, msg.to, true) end
+    end
+    return
+  end
+  if msg.type == "update" and type(msg.version) == "number" and msg.version > VERSION and U and not updateInfo.busy
+      and not U.isBlocked(msg.version) then
     -- another hub has a newer version: take it from that hub
     local failedAt = updateInfo.failed[msg.version]
     if not failedAt or os.epoch("utc") - failedAt > 600000 then os.queueEvent("minerhub_hubupdate", sender, msg.version) end
@@ -1542,10 +1791,32 @@ local function drawUpdate(w, h, now)
   if m then
     list[#list + 1] = { ("[Install version %d]"):format(m.version), "install", c(colours.green, colours.grey), twice("install", installHubUpdate) }
   end
+  local prev = U.previousVersion()
+  if prev then
+    list[#list + 1] = { ("[Roll back all to v%d]"):format(prev), "rollback", c(colours.red, colours.grey),
+      twice("rollback", function() os.queueEvent("minerhub_rollback") end) }
+  end
   y = flow(2, y, w, list)
   if m then
     y = wrapText(2, y, "Hub first (restarts), then other hubs, the turtles and the keeper.", w, c(colours.lightGrey, colours.lightGrey), h)
   end
+  local blocked = U.blockedList()
+  if #blocked > 0 then
+    y = wrapText(2, y, "Blocked (never installed again): v" .. table.concat(blocked, ", v"), w, c(colours.orange, colours.white), h)
+  end
+  -- machines that went back by themselves after crashes
+  local notes = {}
+  for _, id in ipairs(sortedTurtles()) do
+    local r = turtles[id].msg.rolledBack
+    if type(r) == "table" and r.from then notes[#notes + 1] = ("%s: v%d crashed (%s), back to v%d"):format(turtles[id].msg.label, r.from, tostring(r.err), r.to or 0) end
+  end
+  if keeperInfo and type(keeperInfo.rolledBack) == "table" and keeperInfo.rolledBack.from then
+    local r = keeperInfo.rolledBack
+    notes[#notes + 1] = ("Keeper: v%d crashed (%s), back to v%d"):format(r.from, tostring(r.err), r.to or 0)
+  end
+  local own = U.rollbackNote()
+  if own then notes[#notes + 1] = ("This hub: v%d crashed (%s), back to v%d"):format(own.from, tostring(own.err), own.to or 0) end
+  for _, note in ipairs(notes) do y = wrapText(2, y, note, w, c(colours.red, colours.white), h) end
   y = y + 1
   text(2, y, "Versions:")
   y = y + 1
@@ -1858,12 +2129,51 @@ local function onArea(sender, msg)
   end
 end
 
+-- Is the turtle supposed to make progress right now? (Not paused, not
+-- waiting for others, not finished, not the courier.)
+local function shouldWork(msg)
+  if msg.role == "courier" or msg.phase == "idle" or msg.phase == "done" or msg.phase == "left" then return false end
+  if (msg.hold or "run") ~= "run" then return false end
+  local s = tostring(msg.status)
+  return not (s:find("^Waiting") or s:find("^Paused") or s:find("^Updat") or s:find("^Going back to version"))
+end
+
 local function checkOffline()
   local now = os.epoch("utc")
+  local needsHelp = false
   for _, entry in pairs(turtles) do
     local offline = isOffline(entry, now)
     if offline and not entry.wasOffline then ring("alarm") end
     entry.wasOffline = offline
+    -- no progress: not moved, nothing mined, same status
+    local msg = entry.msg
+    local sig = table.concat({ tostring(msg.mined), tostring(msg.x), tostring(msg.y), tostring(msg.z), tostring(msg.status) }, ",")
+    if sig ~= entry.progressSig or not shouldWork(msg) or offline then
+      entry.progressSig, entry.progressAt = sig, now
+      entry.stuck = false
+    elseif not entry.stuck and now - entry.progressAt > STUCK_MINUTES * 60000 then
+      entry.stuck = true
+      ring("alarm")
+    end
+    if not isParked(entry) and (offline or entry.stuck or (msg.alert and not offline)) then needsHelp = true end
+  end
+  -- fuel chests of an area running low
+  for aid in pairs(areas) do
+    local total, done = countChunks(areas[aid])
+    local sum = done < total and areaSummary(aid, now)
+    if sum and sum.chestHours and sum.chestHours < FUEL_WARN_HOURS and sum.chests < (sum.fuel or math.huge) then
+      needsHelp = true
+      if not lastFuelWarn[aid] then lastFuelWarn[aid] = now ring("alarm") end
+    else
+      lastFuelWarn[aid] = nil
+    end
+  end
+  -- ring again while something still needs the player
+  if needsHelp and ALARM_REPEAT_MINUTES > 0 then
+    lastAlarm = lastAlarm or now
+    if now - lastAlarm > ALARM_REPEAT_MINUTES * 60000 then lastAlarm = now ring("alarm") end
+  else
+    lastAlarm = nil
   end
 end
 
@@ -1960,21 +2270,34 @@ local function updateLoop()
   local wait = 10
   while true do
     local timer = os.startTimer(wait)
-    local fromHub, hubVersion
+    local fromHub, hubVersion, exact, rollback
     while true do
-      local event, id, version = os.pullEvent()
+      local event, id, version, ex = os.pullEvent()
       if (event == "timer" and id == timer) or event == "minerhub_check" then break end
-      if event == "minerhub_hubupdate" then fromHub, hubVersion = id, version break end
+      if event == "minerhub_hubupdate" then fromHub, hubVersion, exact = id, version, ex break end
+      if event == "minerhub_rollback" then rollback = true break end
     end
-    if fromHub then
+    if rollback then
+      updateInfo.busy = true
+      os.queueEvent("minerhub_redraw")
+      local ok, err = pcall(rollbackHub)
+      updateInfo.busy = false
+      if ok then os.reboot() end
+      updateInfo.error = "rollback failed: " .. tostring(err)
+      os.queueEvent("minerhub_redraw")
+      wait = UPDATE_CHECK_MINUTES * 60
+    elseif fromHub then
       -- everything from the other hub: its files (also kept for our own
       -- turtles), then install and restart
       updateInfo.busy = true
       os.queueEvent("minerhub_redraw")
       local ok, err = pcall(function()
-        local m, problem = U.fetchManifest(fromHub)
+        local m, problem
+        if exact then m, problem = U.fetchManifestOf(hubVersion, fromHub) else m, problem = U.fetchManifest(fromHub) end
         if not m then error(problem, 0) end
-        if m.version < hubVersion or m.version <= VERSION then error("the other hub has no newer files", 0) end
+        if exact then
+          if m.version ~= hubVersion then error("the other hub has no files of version " .. hubVersion, 0) end
+        elseif m.version < hubVersion or m.version <= VERSION then error("the other hub has no newer files", 0) end
         local contents
         contents, problem = U.collect(m, m.files, fromHub)
         if not contents then error(problem, 0) end
@@ -2003,4 +2326,16 @@ local function updateLoop()
   end
 end
 
-parallel.waitForAny(mainLoop, updateLoop, gpsLoop)
+local ok, err = pcall(parallel.waitForAny, mainLoop, updateLoop, gpsLoop)
+if not ok and err ~= "Terminated" and U then
+  -- shortly after an update: start once more, after a second crash go back
+  local action = U.afterCrash("minerhub", err)
+  if action then
+    print(action == "retry" and "minerhub crashed after an update - restarting once ..." or "minerhub crashed again - going back to the version before ...")
+    print(tostring(err))
+    U.restartOnce("minerhub")
+    sleep(3)
+    os.reboot()
+  end
+end
+if not ok then error(err, 0) end

@@ -614,16 +614,25 @@ function F.trip(force)
 end
 
 ------------------------------------------------------------------ updates
+
+-- The minerupdate library (nil if not installed).
+local function updater()
+  if not fs.exists(UPDATER) then return nil end
+  local ok, U = pcall(function() return loadfile(UPDATER)("lib") end)
+  if ok and type(U) == "table" and U.block then return U end
+  return nil
+end
+
 function F.installUpdate()
-  local version, hub = updateState.want, updateState.hub
-  updateState.want = nil
-  updateState.text = "updating to v" .. version
-  F.setStatus("Updating to version " .. version)
+  local version, hub, exact = updateState.want, updateState.hub, updateState.exact
+  updateState.want, updateState.exact = nil, nil
+  updateState.text = (exact and "going back to v" or "updating to v") .. version
+  F.setStatus((exact and "Going back to version " or "Updating to version ") .. version)
   local ok, err = pcall(function()
     local loader, problem = loadfile(UPDATER)
     if not loader then error(problem, 0) end
     local U = loader("lib")
-    local done, why = U.update({ hub = hub, version = version,
+    local done, why = U.update({ hub = hub, version = version, exact = exact,
       paths = { ["fuelcourier.lua"] = "/" .. shell.getRunningProgram() } })
     if not done then error(why, 0) end
     U.restartOnce("fuelcourier")
@@ -659,6 +668,7 @@ function F.statusMessage()
     trips = S and S.trips or 0, delivered = S and S.delivered or 0,
     version = VERSION, proto = PROTO,
     update = updateState.text,
+    rolledBack = (function() local U = updater() return U and U.rollbackNote() or nil end)(),
     reply = lastReply, replyId = lastReplyId,
   }
 end
@@ -696,9 +706,21 @@ function F.listener()
       elseif protocol == UPDATE_PROTOCOL and msg.type == "update" and type(msg.version) == "number"
           and msg.version > VERSION and fs.exists(UPDATER) then
         local failedAt = updateState.failed[msg.version]
-        if not (failedAt and os.clock() - failedAt < 600) then
+        local U = updater()
+        if not (failedAt and os.clock() - failedAt < 600) and U and not U.isBlocked(msg.version) then
           updateState.want, updateState.hub = msg.version, sender
           os.queueEvent("fuelcourier_wake")
+        end
+      elseif protocol == UPDATE_PROTOCOL and msg.type == "rollback" and type(msg.to) == "number" then
+        local U = updater()
+        if U then
+          U.block(msg.block)
+          local failedAt = updateState.failed[msg.to]
+          if (VERSION > msg.to or U.isBlocked(VERSION)) and not U.isBlocked(msg.to)
+              and not (failedAt and os.clock() - failedAt < 600) and updateState.want ~= msg.to then
+            updateState.want, updateState.hub, updateState.exact = msg.to, sender, true
+            os.queueEvent("fuelcourier_wake")
+          end
         end
       end
     end
@@ -860,6 +882,19 @@ parallel.waitForAny(function()
   ok, err = pcall(F.main)
 end, F.listener, F.reporter)
 if not ok then
+  if tostring(err) ~= "Terminated" then
+    -- shortly after an update: start once more, after a second crash go back
+    local U = updater()
+    local action = U and U.afterCrash("fuelcourier", err)
+    if action then
+      F.setStatus(action == "retry" and "Crashed after an update - restarting" or "Crashed again - going back a version", true)
+      F.sendStatus()
+      print(tostring(err))
+      U.restartOnce("fuelcourier")
+      sleep(3)
+      os.reboot()
+    end
+  end
   F.setStatus("Stopped: " .. tostring(err), true)
   F.sendStatus()
   error(err, 0)

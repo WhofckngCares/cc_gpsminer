@@ -25,6 +25,18 @@
     minerupdate update       update all programs on this computer now
     minerupdate install X    install program X (gpsminer, minerhub, chunkkeeper)
     minerupdate rollback     go back to the version before the last update
+    minerupdate blocked      list the blocked versions
+    minerupdate unblock N    allow version N again
+
+  ROLLING BACK (a new version has a bug)
+    On minerhub: [vN] -> [Roll back all to vM] (press twice). The hub goes
+    back to the version before, blocks the bad one and brings every hub,
+    turtle, the keeper and the courier back to that version. A blocked
+    version is never installed again; the next higher version is. Fix the
+    bug and release it with a higher number.
+    After an update, a program that crashes twice within CRASH_WINDOW goes
+    back to its previous version by itself and blocks the new one (the hub
+    shows it).
 
   AUTOMATIC UPDATES
     minerhub looks for a new version every hour. When it finds one, it
@@ -48,6 +60,11 @@ local SELF            = "minerupdate.lua"
 local HUB_TIMEOUT     = 5   -- seconds to wait for an answer of minerhub
 local DEFAULT_REPO    = "WhofckngCares/cc_gpsminer" -- used by "minerupdate setup" without a repository
 local PROGRAMS        = { gpsminer = true, minerhub = true, chunkkeeper = true, fuelcourier = true }
+local BLOCK_FILE      = DIR .. "/blocked"
+local CRASH_FILE      = DIR .. "/crashes"
+local NOTE_FILE       = DIR .. "/rolledback"
+local CRASH_WINDOW    = 2 * 3600 -- seconds after an update in which crashes count
+local CRASHES_TO_ROLL = 2        -- this many crashes in that time: roll back
 
 ------------------------------------------------------------------ files
 function M.read(path)
@@ -78,6 +95,48 @@ function M.config()
   local cfg = s and textutils.unserialize(s)
   if type(cfg) == "table" and type(cfg.repo) == "string" then return cfg end
   return nil
+end
+
+------------------------------------------------------------------ blocked versions
+function M.blocked()
+  local t = textutils.unserialize(M.read(BLOCK_FILE) or "") or {}
+  local set = {}
+  for _, v in ipairs(type(t) == "table" and t or {}) do
+    if type(v) == "number" then set[v] = true end
+  end
+  return set
+end
+
+function M.blockedList()
+  local list = {}
+  for v in pairs(M.blocked()) do list[#list + 1] = v end
+  table.sort(list)
+  return list
+end
+
+function M.isBlocked(v) return v ~= nil and M.blocked()[v] == true end
+
+-- Adds versions (a number or a list) to the blocked ones. Returns true if
+-- anything was new.
+function M.block(versions)
+  if type(versions) == "number" then versions = { versions } end
+  local set, changed = M.blocked(), false
+  for _, v in ipairs(type(versions) == "table" and versions or {}) do
+    if type(v) == "number" and v % 1 == 0 and not set[v] then set[v], changed = true, true end
+  end
+  if changed then
+    local list = {}
+    for v in pairs(set) do list[#list + 1] = v end
+    table.sort(list)
+    M.write(BLOCK_FILE, textutils.serialize(list))
+  end
+  return changed
+end
+
+function M.unblock(v)
+  local list = {}
+  for _, b in ipairs(M.blockedList()) do if b ~= v then list[#list + 1] = b end end
+  M.write(BLOCK_FILE, textutils.serialize(list))
 end
 
 ------------------------------------------------------------------ checks
@@ -170,6 +229,24 @@ function M.fetchManifest(hub)
   return M.parseManifest(s)
 end
 
+-- The manifest of exactly `version`: from the hub if it has that version,
+-- else from the release on GitHub.
+function M.fetchManifestOf(version, hub)
+  if hub then
+    local s = M.askHub(hub, "manifest", nil)
+    local m = s and M.parseManifest(s)
+    if m and m.version == version then return m end
+  end
+  local cfg = M.config()
+  if not cfg then return nil, "the hub does not have version " .. version .. " and no repository is set" end
+  local s, err = M.httpGet(M.url(cfg, "v" .. version, "manifest.lua"))
+  if not s then return nil, err end
+  local m, problem = M.parseManifest(s)
+  if not m then return nil, problem end
+  m.version = version -- an old release may carry a wrong number
+  return m
+end
+
 -- Downloads the files of version m.version. Returns name -> content.
 function M.collect(m, names, hub)
   local cfg = M.config()
@@ -192,6 +269,12 @@ end
 ------------------------------------------------------------------ cache (minerhub)
 function M.saveCache(m, contents)
   local dir = DIR .. "/cache"
+  -- the files of the version before stay (a rollback needs no download)
+  local old = M.cachedManifest()
+  if old and old.version ~= m.version then
+    if fs.exists(DIR .. "/cache_prev") then fs.delete(DIR .. "/cache_prev") end
+    fs.move(dir, DIR .. "/cache_prev")
+  end
   if fs.exists(dir) then fs.delete(dir) end
   for name, s in pairs(contents) do M.write(dir .. "/" .. name, s) end
   M.write(dir .. "/manifest.lua", textutils.serialize({ version = m.version, files = m.files }))
@@ -203,6 +286,46 @@ end
 
 function M.cached(name)
   return M.read(DIR .. "/cache/" .. name)
+end
+
+-- The version kept from before the last download (or nil).
+function M.previousManifest()
+  return M.parseManifest(M.read(DIR .. "/cache_prev/manifest.lua"))
+end
+
+-- Makes `version` the cached one (the hub hands these files out): from the
+-- kept older files, else downloaded from GitHub.
+function M.cacheVersion(version)
+  local cur = M.cachedManifest()
+  if cur and cur.version == version then return true end
+  local prev = M.previousManifest()
+  if prev and prev.version == version then
+    if fs.exists(DIR .. "/cache") then fs.delete(DIR .. "/cache") end
+    fs.move(DIR .. "/cache_prev", DIR .. "/cache")
+    return true
+  end
+  local m, err = M.fetchManifestOf(version)
+  if not m then return false, err end
+  local contents
+  contents, err = M.collect(m, m.files)
+  if not contents then return false, err end
+  if fs.exists(DIR .. "/cache") then fs.delete(DIR .. "/cache") end
+  for name, s in pairs(contents) do M.write(DIR .. "/cache/" .. name, s) end
+  M.write(DIR .. "/cache/manifest.lua", textutils.serialize({ version = m.version, files = m.files }))
+  return true
+end
+
+-- The version to go back to: the kept older files, else the backup of the
+-- last install.
+function M.previousVersion()
+  local prev = M.previousManifest()
+  if prev and prev.version < M.installedVersion() then return prev.version end
+  local index = textutils.unserialize(M.read(DIR .. "/backup/index") or "")
+  if type(index) == "table" and type(index.version) == "number" and index.version > 0
+      and index.version < M.installedVersion() then
+    return index.version
+  end
+  return nil
 end
 
 ------------------------------------------------------------------ install
@@ -241,17 +364,33 @@ function M.install(version, contents, targets)
     fs.move(t.path .. ".new", t.path)
   end
   M.write(VERSION_FILE, tostring(version))
+  M.write(CRASH_FILE, textutils.serialize({ version = version, at = os.epoch("utc"), crashes = {} }))
+  local note = M.rollbackNote()
+  if note and version > note.from then fs.delete(NOTE_FILE) end -- a newer version: the old crash is history
   return true
 end
 
 -- Everything in one call: newest manifest, download, install.
 -- opts: hub (id), version (wanted at least), paths, extra
+-- opts.exact: install exactly opts.version, also an older one (rollback).
 function M.update(opts)
   opts = opts or {}
-  local m, err = M.fetchManifest(opts.hub)
+  local m, err
+  if opts.exact and opts.version then
+    m, err = M.fetchManifestOf(opts.version, opts.hub)
+  else
+    m, err = M.fetchManifest(opts.hub)
+  end
   if not m then return false, err end
-  if opts.version and m.version < opts.version then return false, "version " .. opts.version .. " is not available yet" end
-  if m.version <= M.installedVersion() and not opts.extra then return true, m.version, "already up to date" end
+  if opts.exact then
+    if m.version == M.installedVersion() and not opts.extra then return true, m.version, "already this version" end
+  else
+    if opts.version and m.version < opts.version then return false, "version " .. opts.version .. " is not available yet" end
+    if M.isBlocked(m.version) and not opts.extra then
+      return false, "version " .. m.version .. " is blocked (minerupdate unblock " .. m.version .. ")"
+    end
+    if m.version <= M.installedVersion() and not opts.extra then return true, m.version, "already up to date" end
+  end
   local targets = M.targets(m, opts.paths, opts.extra)
   local names = {}
   for _, t in ipairs(targets) do names[#names + 1] = t.name end
@@ -275,7 +414,36 @@ function M.rollback()
     end
   end
   M.write(VERSION_FILE, tostring(index.version or 0))
+  fs.delete(DIR .. "/backup") -- used up: a second rollback would undo it
   return true, index.version or 0
+end
+
+-- Call when the program stopped with an error. Shortly after an update the
+-- program is started once more ("retry"); a second crash brings back the
+-- version before and blocks the new one ("rolledback"). Otherwise nil.
+function M.afterCrash(program, err)
+  local info = textutils.unserialize(M.read(CRASH_FILE) or "")
+  local now = os.epoch("utc")
+  if type(info) ~= "table" or info.version ~= M.installedVersion() then return nil end
+  if now - (info.at or 0) > CRASH_WINDOW * 1000 then return nil end
+  if not fs.exists(DIR .. "/backup/index") then return nil end
+  info.crashes = info.crashes or {}
+  info.crashes[#info.crashes + 1] = now
+  M.write(CRASH_FILE, textutils.serialize(info))
+  if #info.crashes < CRASHES_TO_ROLL then return "retry" end
+  local bad = M.installedVersion()
+  local ok, back = M.rollback()
+  if not ok then return nil end
+  M.block(bad)
+  M.write(NOTE_FILE, textutils.serialize({ from = bad, to = back, err = tostring(err):sub(1, 120), at = now, program = program }))
+  return "rolledback", back
+end
+
+-- The last automatic rollback on this computer (for the hub), or nil.
+function M.rollbackNote()
+  local t = textutils.unserialize(M.read(NOTE_FILE) or "")
+  if type(t) == "table" and type(t.from) == "number" then return t end
+  return nil
 end
 
 -- After an update the computer restarts. If no startup file starts
@@ -349,9 +517,25 @@ elseif command == "update" or command == "install" then
   end
 
 elseif command == "rollback" then
+  local bad = M.installedVersion()
   local ok, v = M.rollback()
-  if ok then say("Back to version " .. v .. ".", colours.lime) else say(v, colours.red) end
+  if ok then
+    M.block(bad)
+    say("Back to version " .. v .. ". Version " .. bad .. " is blocked here (minerupdate unblock " .. bad .. ").", colours.lime)
+  else
+    say(v, colours.red)
+  end
+
+elseif command == "blocked" then
+  local list = M.blockedList()
+  print(#list == 0 and "No version is blocked." or ("Blocked: " .. table.concat(list, ", ")))
+
+elseif command == "unblock" then
+  local v = tonumber(args[2] or "")
+  if not v then say("Usage: minerupdate unblock N", colours.red) return end
+  M.unblock(v)
+  say("Version " .. v .. " is allowed again.", colours.lime)
 
 else
-  say("Unknown command. Commands: setup, update, install, rollback", colours.red)
+  say("Unknown command. Commands: setup, update, install, rollback, blocked, unblock", colours.red)
 end

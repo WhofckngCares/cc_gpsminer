@@ -41,7 +41,8 @@ courier all need a GPS signal where they work.
   stacked on top of it (it finds new ones by itself).
 - Optional: chests **left and right** of it with fuel (blaze rods, coal,
   ...) and torches.
-- The space directly above the turtle must stay free.
+- The space directly above the turtle must stay free (also of water and lava:
+  the turtles never seal liquid in a home shaft, so it doesn't wall itself off).
 - Put some fuel into it and run `gpsminer`: create a new area (two corner
   coordinates, F3) or join an existing one. More turtles: same setup at
   their own spot along the edge, then **Join** (or [Join area] on the hub).
@@ -93,5 +94,52 @@ then hands the files to the other hubs, the turtles, the courier and the
 keeper over the modem. Each turtle drives home, unloads, updates, restarts
 and continues its job (finished turtles update while they wait).
 
-Other commands: `minerupdate` (show versions), `minerupdate update`,
-`minerupdate rollback` (back to the version before the last update).
+## When a new version has a bug (rollback)
+
+On the hub: **[vN] → [Roll back all to vM]**, press it twice. The hub goes
+back to the version before (it keeps those files, otherwise it downloads
+them from the release on GitHub), **blocks** the bad version and brings all
+hubs, turtles, the keeper and the courier back to that version. Turtles
+drive home first, like for an update, and continue their job.
+
+A blocked version is never installed again, neither by [Check now] nor
+by another hub. Fix the bug and release the fix with a **higher** number
+(e.g. v3 after a bad v2).
+
+Shortly after an update (2 hours), a program that crashes restarts once;
+if it crashes again, it goes back to its previous version by itself, blocks
+the new one, and the hub's update page shows which machine did that and
+why. This protects against bugs that show up while the program runs; a
+file with a syntax error is never installed in the first place.
+
+Commands on any computer: `minerupdate` (show versions), `minerupdate update`,
+`minerupdate rollback` (this computer only), `minerupdate blocked`,
+`minerupdate unblock N`.
+
+## What the hub shows
+
+- **Time left** for each area (cards, area list, area page). Once a chunk
+  is finished, the hub estimates the rest from it: neighbouring chunks are
+  usually about as high, so the height of an open chunk comes from the
+  finished chunks around it, and the time and fuel per block from all of
+  them. While only a few chunks are done it shows a range ("2h40-3h40").
+- **Fuel still needed** for the area (also as blaze rods / coal), compared
+  with what the turtles carry and the fuel chests hold, and **how long the
+  fuel chests last**. Below `FUEL_WARN_HOURS` (1 h) the hub warns and rings.
+- **[Heights]** on an area's map: layers per chunk (`~` = estimated).
+- A working turtle that makes **no progress** for `STUCK_MINUTES` (10 min)
+  turns red ("NO PROGRESS") and the hub rings. While something needs you,
+  it rings again every `ALARM_REPEAT_MINUTES` (15 min) — needs a speaker
+  next to the hub.
+- **[More] → [Fuel]**: trips home by reason (fuel, full, update, called)
+  and how much fuel the turtle takes along.
+
+## Fuel
+
+At home a turtle takes the fuel it expects to need along: its part of the
+fuel the rest of the area needs (estimate, plus 25 %), at most what fits in
+the turtle (20,000; advanced turtle 100,000). Before the first chunk is
+finished it takes `REFUEL_TARGET` (8,000). It fills the fuel slot and burns
+some of it to make room. From a fuel chest that other turtles share it
+takes at most an equal part (`FUEL_FAIR_SHARE`). Fuel in a turtle is not
+lost when the area is done: it keeps it for the next job.

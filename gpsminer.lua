@@ -84,12 +84,20 @@ local LAST_STORAGE_SLOT    = 15    -- last slot that holds mined blocks
 local FUEL_RESERVE         = 20    -- spare fuel on top of the estimated way home
 local ROUTE_MARGIN         = 40    -- detours on the way home (fuel estimate)
 local MIN_WORK_FUEL        = 300   -- fuel wanted for digging after a trip home
-local REFUEL_TARGET        = 2000  -- at home, fill up to this much fuel if the chests have it
+local REFUEL_TARGET        = 8000  -- at home, carry this much fuel (in the turtle + fuel slot)
+                                   -- until the first chunk is finished; then the turtle
+                                   -- takes what it expects to need for the rest of the area
+local FUEL_BUFFER          = 1.25  -- ... times this
+local FUEL_FAIR_SHARE      = true  -- from a fuel chest shared with other turtles take at
+                                   -- most an equal part of it (beyond what is needed now)
 local UI_HOLD_SECONDS      = 60    -- the turtle stays in place while someone uses its screen:
                                    -- after any key or click, until this long after the last one
 local MAX_STORAGE_CHESTS   = 32
 local SEAL_WALLS           = true  -- fill liquids in the walls of the chunk
 local SEAL_ALL_LAYERS      = true  -- 3-layer mode: also check the walls on the layers above
+local EDGE_CHECK           = "look" -- how: "look" = only step up/down if liquid flowed into
+                                    -- the dug block, "step" = always step up and down (old)
+local FLOW_WAIT            = 1.6   -- seconds liquid needs to flow in (lava 1.5 s, water 0.25 s)
                                    -- and below the turtle (a bit slower at the chunk edges)
 local LOAD_WHOLE_AREA      = true  -- chunkkeeper: ask to keep the whole area loaded (very few
                                    -- /forceload commands). The keeper only does that while all
@@ -146,6 +154,7 @@ local TORCH_NAMES = { ["minecraft:torch"] = true }
 -- Mined items that are burnt as a bonus (BURN_BONUS_FUEL). Saplings too.
 local BONUS_FUEL = { ["minecraft:leaf_litter"] = true, ["minecraft:stick"] = true, ["minecraft:dead_bush"] = true }
 local LIQUIDS = { ["minecraft:water"] = true, ["minecraft:lava"] = true }
+local S_clearedAt = 0 -- when the blocks above/below were dug (os.clock)
 -- Blocks that are placed to stop liquids
 local FILLER = {
   ["minecraft:cobblestone"] = true, ["minecraft:cobbled_deepslate"] = true,
@@ -397,6 +406,67 @@ function F.chunkPart(o, key)
   return x1 .. ":" .. x2 .. ":" .. z1 .. ":" .. z2
 end
 
+-- Estimates the work left in an area from its finished chunks: each
+-- finished chunk carries st = { f = fuel, t = seconds of work, top = highest
+-- dug block, e = empty layers dug above it, cols = columns }. Neighbouring
+-- chunks are mostly about as high, so the height of an open chunk is taken
+-- from the finished chunks near it (the nearer, the more it counts); fuel
+-- and time per column and layer from all of them. Returns nil until a chunk
+-- with statistics is finished, else { fuel, secs, rel (uncertainty, 0.1 =
+-- +-10%), samples, chunks = { key -> { fuel, secs, top } }, avgFuel, avgSecs }.
+function F.estimateArea(a)
+  if type(a) ~= "table" or type(a.chunks) ~= "table" or type(a.floor) ~= "number" then return nil end
+  local function colsOf(key)
+    local part = F.chunkPart(a, key)
+    local x1, x2, z1, z2 = part:match("^(-?%d+):(-?%d+):(-?%d+):(-?%d+)$")
+    if not x1 then return 0 end
+    return (tonumber(x2) - tonumber(x1) + 1) * (tonumber(z2) - tonumber(z1) + 1)
+  end
+  local samples, sumF, sumT, sumU, sumE = {}, 0, 0, 0, 0
+  for key, rec in pairs(a.chunks) do
+    local st = rec.s == "done" and type(rec.st) == "table" and rec.st
+    if st and type(st.f) == "number" and type(st.t) == "number" and type(st.top) == "number" and (st.cols or 0) > 0 then
+      local cx, cz = key:match("^(-?%d+),(-?%d+)$")
+      local units = st.cols * math.max(1, st.top - a.floor + 1 + (st.e or 6))
+      samples[#samples + 1] = { cx = tonumber(cx), cz = tonumber(cz), top = st.top }
+      sumF, sumT, sumU, sumE = sumF + st.f, sumT + st.t, sumU + units, sumE + (st.e or 6)
+    end
+  end
+  if #samples == 0 or sumU <= 0 then return nil end
+  local rateF, rateT, empty = sumF / sumU, sumT / sumU, sumE / #samples
+  local out = { fuel = 0, secs = 0, samples = #samples, chunks = {}, open = 0,
+    rel = math.max(0.1, math.min(0.6, 0.6 / math.sqrt(#samples))) }
+  local totalU = 0
+  for key, rec in pairs(a.chunks) do
+    if rec.s ~= "done" then
+      local cx, cz = key:match("^(-?%d+),(-?%d+)$")
+      cx, cz = tonumber(cx), tonumber(cz)
+      local wsum, tsum = 0, 0
+      for _, smp in ipairs(samples) do
+        local d2 = (smp.cx - cx) ^ 2 + (smp.cz - cz) ^ 2
+        local w = 1 / math.max(d2, 0.5) ^ 1.5
+        wsum, tsum = wsum + w, tsum + w * smp.top
+      end
+      local top = tsum / wsum
+      local layers = top - a.floor + 1 + empty
+      if rec.stage == "sweep" or rec.stage == "torch" then
+        layers = 2 -- only the floor and the torches are left
+      elseif type(rec.y) == "number" then
+        -- dug up to the pass below rec.y; a chunk higher than expected
+        -- still has at least its empty layers to go
+        layers = math.max(layers - (rec.y - 1 - a.floor), empty / 2 + 2)
+      end
+      local units = colsOf(key) * layers
+      totalU = totalU + units
+      local c = { fuel = units * rateF, secs = units * rateT, top = math.floor(top + 0.5) }
+      out.chunks[key] = c
+      out.fuel, out.secs, out.open = out.fuel + c.fuel, out.secs + c.secs, out.open + 1
+    end
+  end
+  out.avgFuel, out.avgSecs = sumF / #samples, sumT / #samples
+  return out
+end
+
 -- An area edited in minerhub (bigger, or a new name) has a higher gv. The
 -- newer outline is taken over, with the new chunks. If two hubs edited it at
 -- the same time (neither outline contains the other), both edits count: the
@@ -546,6 +616,12 @@ function F.clear(dir)
     end
     S.dug = S.dug + 1
     S.mined = S.mined + 1
+    local cs = S.cs
+    if cs and cs.key == S.chunk then
+      local tx, ty, tz = F.targetOf(dir)
+      local r = rects[S.chunk]
+      if r and tx >= r.x1 and tx <= r.x2 and tz >= r.z1 and tz <= r.z2 and (not cs.top or ty > cs.top) then cs.top = ty end
+    end
     sleep(0.05) -- give sand/gravel time to fall down
   end
   return false, "Endless falling blocks"
@@ -926,9 +1002,19 @@ function F.wallSides(c)
   for _, dir in ipairs(sides) do
     local nx, nz = pos.x + DX[dir], pos.z + DZ[dir]
     local rec = F.inFootprint(S.area, nx, nz) and S.area.chunks[F.chunkKey(nx, nz)]
-    if not (rec and rec.s == "done") then open[#open + 1] = dir end
+    if not (rec and rec.s == "done") and not F.isHomeColumn(nx, nz) then open[#open + 1] = dir end
   end
   return open
+end
+
+-- The shaft above a turtle's home (it climbs there to its chests): liquid
+-- in it is never sealed, or the turtle would wall itself off.
+function F.isHomeColumn(x, z)
+  if S.home and S.home.x == x and S.home.z == z then return true end
+  for _, h in pairs(S.area.homes or {}) do
+    if h.x == x and h.z == z then return true end
+  end
+  return false
 end
 
 -- Seals liquid in the walls next to the turtle, on the turtle's layer.
@@ -947,13 +1033,34 @@ function F.freeToStep(dir)
   return not found or (F.isLiquid(block) and not F.isSource(block))
 end
 
--- 3-layer mode: the turtle only sees the walls of its own layer, so at the
--- edge of the chunk it also steps up and down to check the walls of the
--- layers above and below.
+-- 3-layer mode: the turtle only sees the walls of its own layer. A liquid in
+-- the wall of the block above or below flows into it once it is dug out, so
+-- ("look") the turtle checks whether liquid came into those blocks and only
+-- then steps there to seal the wall. "step": always step up and down.
+function F.liquidCameIn(dir)
+  local found, block = DIRS[dir].inspect()
+  return found and F.isLiquid(block) and not F.isSource(block)
+end
+
 function F.sealWallsAllLayers(c)
   local sides = F.wallSides(c)
   F.sealWalls(c, sides)
   if #sides == 0 then return end
+  if EDGE_CHECK ~= "step" then
+    -- lava needs 1.5 s to flow into the new hole: wait for the rest of it
+    local left = FLOW_WAIT - (os.clock() - (S_clearedAt or 0))
+    if left > 0 then sleep(left) end
+    for _, dir in ipairs({ "up", "down" }) do
+      local back = dir == "up" and "down" or "up"
+      if (dir == "up" or pos.y - 1 >= S.area.floor) and F.liquidCameIn(dir) then
+        S.edgeSteps = (S.edgeSteps or 0) + 1
+        F.mine(dir)
+        F.sealWalls(c, F.wallSides(c))
+        F.mine(back)
+      end
+    end
+    return
+  end
   if F.freeToStep("up") then
     F.mine("up")
     F.sealWalls(c, F.wallSides(c))
@@ -1366,7 +1473,7 @@ end
 
 -- Moves a wanted stack in the chest in front to its first slot and sucks it
 -- into `target`. Needs the inventory API of CC: Tweaked.
-function F.takeFromChest(isWanted, target)
+function F.takeFromChest(isWanted, target, count)
   local chest = peripheral.wrap("front")
   if not (chest and chest.list and chest.pushItems) then return false end
   local ok, items = pcall(chest.list)
@@ -1389,7 +1496,7 @@ function F.takeFromChest(isWanted, target)
   turtle.select(target)
   -- only as many as fit into the target slot: the rest would spill into the
   -- next slots, after slot 15 into the fuel slot
-  local space = turtle.getItemSpace(target)
+  local space = math.min(turtle.getItemSpace(target), count or 64)
   local got = space > 0 and turtle.suck(space)
   if parked then
     turtle.select(parked)
@@ -1403,12 +1510,19 @@ end
 -- Fuel used per hour of work: only intervals in which the turtle used fuel
 -- count (waiting at home or paused does not). Recent work counts most
 -- (about the last half hour). Kept in S.fuelUse { used, active }.
-local fuelSample = {}
+local fuelSample, workSample = {}, nil
 function F.trackFuel()
   if not S or F.unlimitedFuel() then return end
   local now, level = os.epoch("utc") / 1000, turtle.getFuelLevel()
+  -- time spent on chunks (for the estimates): not paused, not while off
+  if workSample and S.chunk and not S.hold then
+    local dt = now - workSample
+    if dt > 0 and dt < 60 then S.workSecs = (S.workSecs or 0) + dt end
+  end
+  workSample = now
   if fuelSample.level and fuelSample.at then
     local used, dt = fuelSample.level - level, now - fuelSample.at
+    if used > 0 then S.fuelSpent = (S.fuelSpent or 0) + used end
     if used > 0 and dt > 0 and dt < 120 then
       local u = S.fuelUse or { used = 0, active = 0 }
       local keep = math.exp(-dt / 1800)
@@ -1502,6 +1616,117 @@ function F.fuelFromSideChests(need)
   end
 end
 
+-- How many turtles share the fuel chest on `side` of the home (this one
+-- included). Only turtles that still work or will take a chunk count.
+function F.chestSharers(side)
+  local x, z = S.home.x + DX[side], S.home.z + DZ[side]
+  local free, owners = false, {}
+  for _, rec in pairs(S.area.chunks) do
+    if rec.s == "free" then free = true end
+    if rec.s == "claimed" and rec.o then owners[rec.o] = true end
+  end
+  local n = 0
+  for id, h in pairs(S.area.homes or {}) do
+    if h.y == S.home.y and type(h.facing) == "number" and (id == ID or free or owners[id]) then
+      local l, r = (h.facing + 3) % 4, (h.facing + 1) % 4
+      if (h.x + DX[l] == x and h.z + DZ[l] == z) or (h.x + DX[r] == x and h.z + DZ[r] == z) then n = n + 1 end
+    end
+  end
+  return math.max(1, n)
+end
+
+-- The fuel to carry (in the turtle + fuel slot) when leaving home. Once a
+-- chunk with statistics is finished: this turtle's part of the fuel the
+-- rest of the area needs (estimate) plus FUEL_BUFFER, else REFUEL_TARGET.
+function F.fuelTarget()
+  local est = F.estimateArea(S.area)
+  local target = REFUEL_TARGET
+  if est then
+    local owners, n = {}, 0
+    for _, rec in pairs(S.area.chunks) do
+      if rec.s == "claimed" and rec.o and not owners[rec.o] then owners[rec.o], n = true, n + 1 end
+    end
+    if not owners[ID] then n = n + 1 end
+    local mine = S.chunk and est.chunks[S.chunk] and est.chunks[S.chunk].fuel or 0
+    target = math.max(mine, est.fuel / n) * FUEL_BUFFER + MIN_WORK_FUEL
+  end
+  target = math.floor(math.min(target, F.fuelLimit()))
+  S.fuelTarget = target
+  return target
+end
+
+-- At home: takes fuel from the fuel chests until the turtle carries
+-- `target` (fuel level + the fuel slot). The fuel slot is filled; when it is
+-- full, some of it is burnt to make room. From a shared chest the turtle
+-- takes at most an equal part (FUEL_FAIR_SHARE).
+function F.topUpFuel(target)
+  local function slotFuel()
+    local item = turtle.getItemDetail(FUEL_SLOT)
+    if not item or not FUEL_NAMES[item.name] then return 0 end
+    return item.count * (F.fuelValue(item.name) or 0)
+  end
+  if turtle.getFuelLevel() + slotFuel() >= target then return end
+  F.setStatus("Taking fuel along")
+  for _, side in ipairs(F.sideDirs()) do
+    F.face(side)
+    local chest = F.inventoryInFront() and peripheral.wrap("front")
+    if chest and chest.list then
+      local allowance = math.huge
+      if FUEL_FAIR_SHARE then
+        local sharers = F.chestSharers(side)
+        if sharers > 1 then
+          local inChest = 0
+          local ok, items = pcall(chest.list)
+          for _, it in pairs(ok and items or {}) do
+            if FUEL_NAMES[it.name] then inChest = inChest + it.count * (F.fuelValue(it.name) or 0) end
+          end
+          allowance = inChest / sharers
+        end
+      end
+      local taken, burntForKind = 0, false
+      for _ = 1, 100 do
+        local level = turtle.getFuelLevel()
+        if level + slotFuel() >= target or taken >= allowance then break end
+        local item = turtle.getItemDetail(FUEL_SLOT)
+        if item and (F.wrongInFuelSlot() or not FUEL_NAMES[item.name]) then
+          if not F.moveFuelSlotToStorage() then break end -- e.g. an empty bucket
+          item = nil
+        end
+        local value = item and F.fuelValue(item.name) or 120
+        local space = item and turtle.getItemSpace(FUEL_SLOT) or 64
+        if space == 0 then
+          -- the slot is full: burn some of it (the fuel stays with the turtle)
+          local n = math.min(item.count, math.floor((F.fuelLimit() - level) / value))
+          if n <= 0 then break end
+          turtle.select(FUEL_SLOT)
+          turtle.refuel(n)
+          turtle.select(1)
+        else
+          local wanted = math.ceil((target - level - slotFuel()) / value)
+          if allowance < math.huge then wanted = math.min(wanted, math.ceil((allowance - taken) / value)) end
+          local before = turtle.getItemCount(FUEL_SLOT)
+          local name = item and item.name
+          F.takeFromChest(function(n) if name then return n == name end return FUEL_NAMES[n] == true end,
+            FUEL_SLOT, math.min(space, math.max(1, wanted)))
+          local got = turtle.getItemCount(FUEL_SLOT) - before
+          if got <= 0 then
+            -- the chest has another kind of fuel: burn the slot empty first
+            if not item or burntForKind or item.count * value > F.fuelLimit() - level then break end
+            burntForKind = true
+            turtle.select(FUEL_SLOT)
+            turtle.refuel()
+            turtle.select(1)
+          else
+            F.rememberFuel()
+            local now = turtle.getItemDetail(FUEL_SLOT)
+            taken = taken + got * ((now and F.fuelValue(now.name)) or value)
+          end
+        end
+      end
+    end
+  end
+end
+
 function F.ensureFuel(need)
   if F.unlimitedFuel() then return end
   need = math.min(need, F.fuelLimit())
@@ -1549,11 +1774,8 @@ function F.service(target)
   F.absorbMinedFuel()
   F.unload()
   F.ensureFuel(2 * F.distFromHome(target) + F.storageClimb() + MIN_WORK_FUEL)
-  -- while at home anyway, take more fuel along (fewer trips home)
-  if not F.unlimitedFuel() and turtle.getFuelLevel() < REFUEL_TARGET then
-    F.refuelFromSlot(REFUEL_TARGET)
-    if turtle.getFuelLevel() < REFUEL_TARGET then F.fuelFromSideChests(REFUEL_TARGET) end
-  end
+  -- while at home anyway, take fuel along for the work ahead (fewer trips)
+  if not F.unlimitedFuel() then F.topUpFuel(F.fuelTarget()) end
   F.restockTorches()
   F.scanFuelChests()
   F.face(F.backDir())
@@ -1561,10 +1783,17 @@ function F.service(target)
 end
 
 -- Before a longer trip: go home first if fuel or space would run out.
+-- Counts a trip home by its reason (shown on minerhub).
+function F.countTrip(reason)
+  S.tripsBy = S.tripsBy or {}
+  S.tripsBy[reason] = (S.tripsBy[reason] or 0) + 1
+end
+
 function F.prepareTrip(t)
   local need = F.tripFuel(t)
   local fuelOk = F.unlimitedFuel() or turtle.getFuelLevel() >= need or F.refuelFromSlot(need)
   if fuelOk and not F.inventoryFull() then return end
+  F.countTrip(fuelOk and "full" or "fuel")
   F.setStatus("Going home first")
   F.goHome()
   F.service(t)
@@ -1588,10 +1817,43 @@ end
 ------------------------------------------------------------------ updates (minerupdate)
 F.updateState = { failed = {} } -- want/hub: version minerhub offers; text: shown in minerhub
 
+-- Versions rolled back on minerhub (or here after crashes) are never taken.
+function F.blockedVersions()
+  local f = fs.exists("/.minerupdate/blocked") and fs.open("/.minerupdate/blocked", "r")
+  local t = f and textutils.unserialize(f.readAll())
+  if f then f.close() end
+  local set = {}
+  for _, v in ipairs(type(t) == "table" and t or {}) do set[v] = true end
+  return set
+end
+
+-- The last automatic rollback here (shown on minerhub), or nil.
+function F.rollbackNote()
+  local f = fs.exists("/.minerupdate/rolledback") and fs.open("/.minerupdate/rolledback", "r")
+  local t = f and textutils.unserialize(f.readAll())
+  if f then f.close() end
+  return type(t) == "table" and t or nil
+end
+
+-- minerhub rolled a version back: block it and go back to msg.to (at the
+-- next safe moment, like an update).
+function F.onRollback(sender, msg)
+  if type(msg.to) ~= "number" or not fs.exists(UPDATER) then return end
+  local ok, U = pcall(function() return loadfile(UPDATER)("lib") end)
+  if not ok or type(U) ~= "table" or not U.block then return end
+  U.block(msg.block)
+  local st = F.updateState
+  if (VERSION > msg.to or U.isBlocked(VERSION)) and not U.isBlocked(msg.to) and not st.busy and st.want ~= msg.to then
+    if st.failed[msg.to] and os.clock() - st.failed[msg.to] < 600 then return end
+    st.want, st.hub, st.exact = msg.to, sender, true
+  end
+end
+
 -- minerhub offers a new version: it is installed at the next safe moment.
 function F.onUpdateRequest(sender, version)
   local st = F.updateState
   if type(version) ~= "number" or version <= VERSION or st.busy or st.want == version then return end
+  if F.blockedVersions()[version] then return end
   if st.failed[version] and os.clock() - st.failed[version] < 600 then return end
   if not fs.exists(UPDATER) then
     if st.text ~= "minerupdate missing" then print("Version " .. version .. " is available, but minerupdate is not installed.") end
@@ -1605,17 +1867,17 @@ end
 -- Returns false if it failed.
 function F.installUpdate(restartArg)
   local st = F.updateState
-  local version, hub = st.want, st.hub
-  st.want, st.busy = nil, true
-  st.text = "updating to v" .. version
-  F.setStatus("Updating to version " .. version)
+  local version, hub, exact = st.want, st.hub, st.exact
+  st.want, st.busy, st.exact = nil, true, nil
+  st.text = (exact and "going back to v" or "updating to v") .. version
+  F.setStatus((exact and "Going back to version " or "Updating to version ") .. version)
   print(("Updating to version %d ..."):format(version))
   sendStatus()
   local ok, err = pcall(function()
     local loader, problem = loadfile(UPDATER)
     if not loader then error(problem, 0) end
     local U = loader("lib")
-    local done, why = U.update({ hub = hub, version = version,
+    local done, why = U.update({ hub = hub, version = version, exact = exact,
       paths = { ["gpsminer.lua"] = "/" .. shell.getRunningProgram() } })
     if not done then error(why, 0) end
     if restartArg then U.restartOnce("gpsminer", restartArg)
@@ -1642,6 +1904,7 @@ function F.updateAtHome()
   if not F.updateState.want then return end
   local saved = { x = pos.x, y = pos.y, z = pos.z, facing = S.facing }
   local before = status.text
+  F.countTrip("update")
   print("A new version is available - going home to update.")
   F.setStatus("Going home to update")
   F.goHome()
@@ -1669,6 +1932,7 @@ function F.checkHold()
   end
   if S.hold == "home" then
     print("Going home.")
+    F.countTrip("called")
     F.setStatus("Called home")
     local saved = { x = pos.x, y = pos.y, z = pos.z, facing = S.facing }
     F.goHome()
@@ -1705,6 +1969,7 @@ function F.maintenance()
   local oldStatus = status.text
   F.setStatus("Going home: " .. reason:lower())
   S.trips = S.trips + 1
+  F.countTrip(lowFuel and "fuel" or "full")
   F.goHome()
   F.service(saved)
   F.setStatus("Going back to work")
@@ -1750,6 +2015,7 @@ function F.workPosition(c, mode)
       local _, _, down = F.clear("down")
       if down and F.isSource(down) then F.fillLiquid("down", false) end
     end
+    S_clearedAt = os.clock() -- after both digs: liquid starts to flow in now
   elseif mode == "sweep" then
     F.clear("up")
   end
@@ -1928,7 +2194,11 @@ function F.claimChunk()
     broadcastArea()
     sleep(CLAIM_WAIT)
     local now = S.area.chunks[key]
-    if now.s == "claimed" and now.o == ID then return key end
+    if now.s == "claimed" and now.o == ID then
+      -- statistics for the estimates: only a chunk dug from the start counts
+      S.cs = { key = key, f = S.fuelSpent or 0, t = S.workSecs or 0, full = rec.y == nil and rec.stage == nil }
+      return key
+    end
     print("Another turtle was faster, trying the next chunk.")
   end
 end
@@ -1937,7 +2207,13 @@ function F.markDone()
   local rec = F.chunkRecord()
   if rec then
     rec.s, rec.v = "done", (rec.v or 0) + 1
+    local cs, r = S.cs, rects[S.chunk]
+    if cs and cs.key == S.chunk and cs.full and cs.top and r then
+      rec.st = { f = (S.fuelSpent or 0) - cs.f, t = math.floor((S.workSecs or 0) - cs.t),
+        top = cs.top, e = EMPTY_LAYERS_TO_STOP, cols = (r.x2 - r.x1 + 1) * (r.z2 - r.z1 + 1) }
+    end
   end
+  S.cs = nil
   print("Chunk done.")
   S.chunk, S.phase = nil, "pick"
   F.save()
@@ -2363,6 +2639,7 @@ function F.statusMessage()
     fuelItems = S and F.carriedFuel() or nil,
     fuelChests = S and S.fuelChests or nil,
     update = F.updateState and F.updateState.text or nil,
+    rolledBack = F.rollbackNote(),
   }
   if pos and S then msg.facing = S.facing end
   if S then
@@ -2378,6 +2655,9 @@ function F.statusMessage()
     msg.layer     = pos.y - S.area.floor
     msg.mined     = S.mined
     msg.trips     = S.trips
+    msg.tripsBy   = S.tripsBy
+    msg.fuelTarget = S.fuelTarget
+    msg.fuelName  = S.fuelName
     msg.elapsed   = os.epoch("utc") - S.startTime
     msg.torches   = torchCount
     msg.junkList  = S.junkList
@@ -2395,7 +2675,7 @@ sendStatus = function()
   if F.finishedMsg then
     -- finished, restarted after an update: the saved last status
     local msg = F.finishedMsg
-    msg.version, msg.proto, msg.update = VERSION, PROTO, F.updateState.text
+    msg.version, msg.proto, msg.update, msg.rolledBack = VERSION, PROTO, F.updateState.text, F.rollbackNote()
     pcall(rednet.broadcast, msg, PROTOCOL)
     return
   end
@@ -2738,6 +3018,8 @@ function F.listener()
       end
     elseif event == "rednet_message" and p3 == UPDATE_PROTOCOL and type(p2) == "table" and p2.type == "update" then
       F.onUpdateRequest(p1, p2.version)
+    elseif event == "rednet_message" and p3 == UPDATE_PROTOCOL and type(p2) == "table" and p2.type == "rollback" then
+      F.onRollback(p1, p2)
     elseif event == "rednet_message" and p3 == AREA_PROTOCOL and type(p2) == "table" then
       if p2.type == "areaRequest" and S then
         rednet.send(p1, { type = "area", area = S.area, proto = PROTO }, AREA_PROTOCOL)
@@ -3135,6 +3417,30 @@ function F.resumeJob()
 end
 
 ------------------------------------------------------------------ main
+-- Shortly after an update a crash restarts the turtle once (it continues
+-- its job); a second crash brings back the version before (minerupdate).
+-- Returns false if nothing was done.
+function F.crashAfterUpdate(err)
+  if not fs.exists(UPDATER) then return false end
+  local ok, U = pcall(function() return loadfile(UPDATER)("lib") end)
+  if not ok or type(U) ~= "table" or not U.afterCrash then return false end
+  local action, back = U.afterCrash("gpsminer", err)
+  if not action then return false end
+  F.say("Error: " .. err, colours.red)
+  if action == "retry" then
+    F.setStatus("Crashed after an update - restarting", true)
+    print("Crashed soon after an update - restarting once ...")
+  else
+    F.setStatus(("Crashed again - back to version %d"):format(back or 0), true)
+    print(("Crashed again - going back to version %d ..."):format(back or 0))
+  end
+  sendStatus()
+  sleep(2)
+  sendStatus()
+  os.reboot()
+  return true
+end
+
 function F.finish(ok, err)
   if not S then
     workScreen = false
@@ -3148,6 +3454,7 @@ function F.finish(ok, err)
     F.setStatus(S.phase == "left" and "Left the area" or "Finished")
   else
     err = tostring(err)
+    if err ~= "Terminated" and F.crashAfterUpdate(err) then return end
     F.say("Error: " .. err, colours.red)
     F.setStatus(err == "Terminated" and "Stopped by user" or ("Error: " .. err), true)
     F.removeStartup() -- no automatic restart; "gpsminer resume" continues
@@ -3243,6 +3550,7 @@ function F.finishedMode()
     while true do
       local _, sender, m, protocol = os.pullEvent("rednet_message")
       if protocol == UPDATE_PROTOCOL and type(m) == "table" and m.type == "update" then F.onUpdateRequest(sender, m.version) end
+      if protocol == UPDATE_PROTOCOL and type(m) == "table" and m.type == "rollback" then F.onRollback(sender, m) end
     end
   end
   parallel.waitForAny(announce, updates, F.waitFinished)
