@@ -149,6 +149,8 @@ local mainScroll = 0 -- first turtle shown in the compact list
 
 ------------------------------------------------------------------ storage
 local function loadData()
+  -- stopped while saving: the new file is complete (written before the swap)
+  if not fs.exists(DATA_FILE) and fs.exists(DATA_FILE .. ".new") then fs.move(DATA_FILE .. ".new", DATA_FILE) end
   if not fs.exists(DATA_FILE) then return end
   local f = fs.open(DATA_FILE, "r")
   local data = textutils.unserialize(f.readAll())
@@ -187,13 +189,29 @@ local function cardsFromHomes()
         turtles[id] = { seen = 0, wasOffline = true, msg = {
           label = type(h.label) == "string" and h.label or ("Turtle #" .. id),
           status = "Not heard from by this hub - probably at its home", placeholder = true,
-          x = h.x, y = h.y, z = h.z, facing = h.facing, home = h, areaId = aid, areaName = a.name,
+          x = h.x, y = h.y, z = h.z, facing = h.facing, areaId = aid, areaName = a.name,
+          home = { x = h.x, y = h.y, z = h.z, facing = h.facing }, -- a copy: saved twice otherwise
           version = VERSION, proto = PROTO } }
         added = true
       end
     end
   end
   if added then dirty = true end
+end
+
+-- A deep copy in which no table appears twice (textutils.serialize stops
+-- with "Cannot serialize table with repeated entries" otherwise).
+local function plainCopy(v, path)
+  if type(v) ~= "table" then return v end
+  path = path or {}
+  if path[v] then return nil end -- a loop: left out
+  path[v] = true
+  local out = {}
+  for k, x in pairs(v) do
+    if type(k) ~= "table" then out[k] = plainCopy(x, path) end
+  end
+  path[v] = nil
+  return out
 end
 
 local function saveData()
@@ -203,9 +221,22 @@ local function saveData()
   for id, entry in pairs(turtles) do
     parked[id] = { msg = entry.msg, seen = entry.seen }
   end
-  local f = fs.open(DATA_FILE, "w")
-  f.write(textutils.serialize({ areas = areas, parked = parked, removed = removed, seenNotes = seenNotes }))
-  f.close()
+  local ok, text = pcall(textutils.serialize, plainCopy({ areas = areas, parked = parked, removed = removed, seenNotes = seenNotes }))
+  if not ok then return end -- keep the old file rather than losing it
+  -- write a new file, then swap: a full disk or a crash never empties it
+  local f = fs.open(DATA_FILE .. ".new", "w")
+  if not f then return end
+  local written = pcall(function()
+    f.write(text)
+    f.close()
+  end)
+  if not written then
+    pcall(f.close)
+    pcall(fs.delete, DATA_FILE .. ".new")
+    return
+  end
+  if fs.exists(DATA_FILE) then fs.delete(DATA_FILE) end
+  fs.move(DATA_FILE .. ".new", DATA_FILE)
   dirty = false
 end
 
@@ -715,6 +746,18 @@ local function drawCard(x, y, w, id, now)
     dirty = true
   end))
 
+  if msg.placeholder then
+    -- a card made from the turtle's home (no message from it yet)
+    for row = 1, 7 do line(row, "") end
+    text(x, y + 1, marquee("NOT HEARD FROM - " .. msg.status, w), c(colours.red, colours.white))
+    line(2, "Area " .. tostring(msg.areaName or "?"))
+    line(4, "Wakes up when you come near", c(colours.lightGrey, colours.lightGrey))
+    line(5, "(its chunk is not loaded)", c(colours.lightGrey, colours.lightGrey))
+    line(7, ("At home? %d %d %d"):format(msg.x, msg.y, msg.z), c(colours.lightBlue, colours.white))
+    button(x + w - 6, y + 7, "[Find]", "find" .. id, c(colours.cyan, colours.grey), function() openFind(id) end)
+    return
+  end
+
   local statusText = msg.status
   if msg.finishing then statusText = statusText .. " (finishing chunk)" end
   if offline then statusText = ("OFFLINE %s (%s)"):format(duration(ago * 1000), msg.status) end
@@ -808,6 +851,13 @@ local function drawCardSmall(x, y, w, id, now)
     turtles[id] = nil
     dirty = true
   end))
+  if msg.placeholder then
+    text(x, y + 1, marquee("NOT HEARD FROM - " .. msg.status, w), c(colours.red, colours.white))
+    line(2, "Area " .. tostring(msg.areaName or "?"), c(colours.lightGrey, colours.lightGrey))
+    line(3, ("Home %d %d %d"):format(msg.x, msg.y, msg.z), c(colours.lightBlue, colours.white))
+    button(x + w - 6, y + 3, "[Find]", "find" .. id, c(colours.cyan, colours.grey), function() openFind(id) end)
+    return
+  end
   local statusText = msg.status
   if offline then statusText = ("OFFLINE %s"):format(duration(ago * 1000)) end
   if msg.proto ~= PROTO and not offline then statusText = "OTHER VERSION: " .. msg.status end
@@ -2044,7 +2094,7 @@ local function drawFind(w, h, now)
   end
   text(x0, 3, fit((atHome and "Home   %d %d %d" or "Turtle %d %d %d"):format(tx, ty, tz), w - 9))
   local age = math.floor((now - entry.seen) / 1000)
-  local ageText = age < 60 and (age .. "s ago") or (duration(now - entry.seen) .. " ago")
+  local ageText = msg.placeholder and "not heard" or (age < 60 and (age .. "s ago") or (duration(now - entry.seen) .. " ago"))
   text(w - #ageText, 3, " " .. ageText, isOffline(entry, now) and c(colours.red, colours.white) or c(colours.lightGrey, colours.lightGrey))
   local me = finder.pos
   if not me or not finder.at or now - finder.at > 10000 then
