@@ -115,6 +115,14 @@ end
 
 local turtles = {} -- id -> { msg, seen, request, action, alarmed, wasOffline }
 local updateInfo = { lastOffer = 0, lastHello = 0, failed = {} } -- newest, checked, error, busy
+local seenNotes = 0 -- the version whose "what's new" the player has seen (saved)
+
+-- The notes of the installed version, if it has some the player has not seen.
+local function unseenNotes()
+  local m = U and U.cachedManifest()
+  if m and m.version == VERSION and m.notes and seenNotes < VERSION then return m.notes end
+  return nil
+end
 local lastFuelWarn, lastAlarm = {}, nil -- areas whose fuel chests run low; when the alarm last rang
 local otherHubs = {} -- id -> { version, label, seen }: other minerhubs (they update each other)
 -- Cards of finished turtles removed with [x]: id -> time. A finished turtle
@@ -146,6 +154,7 @@ local function loadData()
   local data = textutils.unserialize(f.readAll())
   f.close()
   if type(data) == "table" and type(data.areas) == "table" then areas = data.areas end
+  if type(data) == "table" and type(data.seenNotes) == "number" then seenNotes = data.seenNotes end
   if type(data) == "table" and type(data.removed) == "table" then
     local cutoff = os.epoch("utc") - 30 * 86400000
     for id, t in pairs(data.removed) do
@@ -195,7 +204,7 @@ local function saveData()
     parked[id] = { msg = entry.msg, seen = entry.seen }
   end
   local f = fs.open(DATA_FILE, "w")
-  f.write(textutils.serialize({ areas = areas, parked = parked, removed = removed }))
+  f.write(textutils.serialize({ areas = areas, parked = parked, removed = removed, seenNotes = seenNotes }))
   f.close()
   dirty = false
 end
@@ -860,6 +869,8 @@ local function drawMainSmall(w, h, now, ids, online)
   local newer = U and U.cachedManifest()
   if newer and newer.version > VERSION then
     button(bx, 1, ("[Upd v%d]"):format(newer.version), "update", c(colours.green, colours.grey), function() view = { name = "update" } end)
+  elseif unseenNotes() then
+    button(bx, 1, ("[v%d new]"):format(VERSION), "update", c(colours.green, colours.grey), function() view = { name = "update" } end)
   else
     button(bx, 1, ("[v%d]"):format(VERSION), "update", c(colours.grey, colours.grey), function() view = { name = "update" } end)
   end
@@ -908,6 +919,8 @@ local function drawMain(w, h, now)
   local newer = U and U.cachedManifest()
   if newer and newer.version > VERSION then
     bx = button(bx, 1, ("[Update v%d]"):format(newer.version), "update", c(colours.green, colours.grey), function() view = { name = "update" } end)
+  elseif unseenNotes() then
+    bx = button(bx, 1, ("[v%d: what's new]"):format(VERSION), "update", c(colours.green, colours.grey), function() view = { name = "update" } end)
   else
     bx = button(bx, 1, ("[v%d]"):format(VERSION), "update", c(colours.grey, colours.grey), function() view = { name = "update" } end)
   end
@@ -1731,7 +1744,8 @@ local function checkForUpdate()
   if m.version >= VERSION and not (cached and cached.version == m.version) then
     local contents, problem = U.collect(m, m.files)
     if not contents then error(problem, 0) end
-    U.saveCache(m, contents)
+    local saved, why = U.saveCache(m, contents)
+    if not saved then error(why, 0) end -- shown on the update page
   end
 end
 
@@ -1949,6 +1963,23 @@ local function drawUpdate(w, h, now)
     jtext = "Junk list: " .. tostring(junkInfo.state)
   end
   if jtext then y = wrapText(2, y, jtext, w, c(colours.lightGrey, colours.lightGrey), h) end
+  -- what's new: in the version that can be installed, else in this one
+  local current = U.cachedManifest()
+  local notesOf = (m and m.notes and m) or (current and current.version == VERSION and current.notes and current) or nil
+  if notesOf and y < h then
+    y = y + 1
+    text(2, y, fit(("What's new in version %d:"):format(notesOf.version), w - 2), notesOf == m and c(colours.lime, colours.white) or colours.white)
+    y = y + 1
+    for _, note in ipairs(notesOf.notes) do
+      if y > h then break end
+      text(2, y, "-", c(colours.lightGrey, colours.lightGrey))
+      y = wrapText(4, y, note, w, c(colours.lightGrey, colours.lightGrey), h)
+    end
+  end
+  if notesOf == current and seenNotes < VERSION then
+    seenNotes = VERSION -- seen now
+    dirty = true
+  end
   -- machines that went back by themselves after crashes
   local notes = {}
   for _, id in ipairs(sortedTurtles()) do
@@ -2458,7 +2489,8 @@ local function updateLoop()
         local contents
         contents, problem = U.collect(m, m.files, fromHub)
         if not contents then error(problem, 0) end
-        U.saveCache(m, contents)
+        local saved, why = U.saveCache(m, contents)
+        if not saved then error(why, 0) end
         local done
         done, problem = U.install(m.version, contents, U.targets(m, { ["minerhub.lua"] = "/" .. shell.getRunningProgram() }))
         if not done then error(problem, 0) end

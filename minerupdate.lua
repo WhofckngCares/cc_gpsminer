@@ -76,14 +76,40 @@ function M.read(path)
   return s
 end
 
+-- Writes a file. A full disk ("Out of space") is not an error that stops
+-- the program: returns false and why, and removes the half-written file.
 function M.write(path, s)
   local dir = path:match("^(.*)/[^/]*$")
   if dir and dir ~= "" and not fs.isDir(dir) then fs.makeDir(dir) end
   local f = fs.open(path, "w")
-  if not f then return false end
-  f.write(s)
-  f.close()
+  if not f then return false, "cannot open " .. path end
+  local ok, err = pcall(function()
+    f.write(s)
+    f.close()
+  end)
+  if not ok then
+    pcall(f.close)
+    pcall(fs.delete, path)
+    return false, tostring(err):find("space") and "the disk is full" or tostring(err)
+  end
   return true
+end
+
+-- Frees disk space: the copy of an older version kept by earlier versions
+-- of this program, and files left over from an update that did not finish.
+function M.cleanup()
+  if fs.exists(DIR .. "/cache_prev") then fs.delete(DIR .. "/cache_prev") end
+  for _, name in ipairs(fs.list("/")) do
+    if name:match("%.lua%.new$") then fs.delete("/" .. name) end
+  end
+end
+
+-- "512 KB free" style text, and whether `bytes` more fit (with room to spare).
+local function kb(n) return math.floor(n / 1024 + 0.5) .. " KB" end
+function M.fits(bytes)
+  local free = fs.getFreeSpace("/")
+  if free == "unlimited" or type(free) ~= "number" then return true end
+  return free >= bytes + 16 * 1024, free
 end
 
 function M.installedVersion()
@@ -157,6 +183,14 @@ function M.parseManifest(s)
       return nil, "bad file name in manifest.lua: " .. tostring(name)
     end
   end
+  -- notes = { "what is new", ... } (shown on minerhub; optional)
+  local notes = {}
+  if type(m.notes) == "table" then
+    for _, line in ipairs(m.notes) do
+      if type(line) == "string" and #notes < 30 then notes[#notes + 1] = line:sub(1, 200) end
+    end
+  end
+  m.notes = #notes > 0 and notes or nil
   return m
 end
 
@@ -325,17 +359,28 @@ function M.collect(m, names, hub)
 end
 
 ------------------------------------------------------------------ cache (minerhub)
+-- Keeps the files of a version (minerhub hands them out). Only one version
+-- is kept: a computer has 1 MB by default. A rollback downloads the older
+-- version from its release on GitHub again. Returns false and why if the
+-- disk is too full.
 function M.saveCache(m, contents)
   local dir = DIR .. "/cache"
-  -- the files of the version before stay (a rollback needs no download)
-  local old = M.cachedManifest()
-  if old and old.version ~= m.version then
-    if fs.exists(DIR .. "/cache_prev") then fs.delete(DIR .. "/cache_prev") end
-    fs.move(dir, DIR .. "/cache_prev")
-  end
+  M.cleanup()
   if fs.exists(dir) then fs.delete(dir) end
-  for name, s in pairs(contents) do M.write(dir .. "/" .. name, s) end
-  M.write(dir .. "/manifest.lua", textutils.serialize({ version = m.version, files = m.files }))
+  local size = 0
+  for _, s in pairs(contents) do size = size + #s end
+  local fits, free = M.fits(size)
+  if not fits then
+    return false, ("not enough disk space for the files of version %d: %s free, %s needed"):format(m.version, kb(free), kb(size))
+  end
+  for name, s in pairs(contents) do
+    local ok, err = M.write(dir .. "/" .. name, s)
+    if not ok then fs.delete(dir) return false, err end
+  end
+  -- the manifest last: a cache without it does not count
+  local ok, err = M.write(dir .. "/manifest.lua", textutils.serialize({ version = m.version, files = m.files, notes = m.notes }))
+  if not ok then fs.delete(dir) return false, err end
+  return true
 end
 
 function M.cachedManifest()
@@ -346,9 +391,10 @@ function M.cached(name)
   return M.read(DIR .. "/cache/" .. name)
 end
 
--- The version kept from before the last download (or nil).
+-- The version kept from before the last download: no longer kept (disk
+-- space); always nil, the backup and GitHub are used instead.
 function M.previousManifest()
-  return M.parseManifest(M.read(DIR .. "/cache_prev/manifest.lua"))
+  return nil
 end
 
 -- Makes `version` the cached one (the hub hands these files out): from the
@@ -367,10 +413,7 @@ function M.cacheVersion(version)
   local contents
   contents, err = M.collect(m, m.files)
   if not contents then return false, err end
-  if fs.exists(DIR .. "/cache") then fs.delete(DIR .. "/cache") end
-  for name, s in pairs(contents) do M.write(DIR .. "/cache/" .. name, s) end
-  M.write(DIR .. "/cache/manifest.lua", textutils.serialize({ version = m.version, files = m.files }))
-  return true
+  return M.saveCache(m, contents)
 end
 
 -- The version to go back to: the kept older files, else the backup of the
@@ -405,18 +448,35 @@ function M.install(version, contents, targets)
   for _, t in ipairs(targets) do
     if not contents[t.name] then return false, "missing " .. t.name end
   end
+  M.cleanup()
   local backup = DIR .. "/backup"
   if fs.exists(backup) then fs.delete(backup) end
+  -- room for the new files and the backup of the old ones
+  local need = 0
+  for _, t in ipairs(targets) do
+    need = need + #contents[t.name] + (fs.exists(t.path) and fs.getSize(t.path) or 0)
+  end
+  local fits, free = M.fits(need)
+  if not fits then
+    return false, ("not enough disk space: %s free, %s needed (delete files you do not need)"):format(kb(free), kb(need))
+  end
+  local function giveUp(err)
+    for _, t in ipairs(targets) do if fs.exists(t.path .. ".new") then fs.delete(t.path .. ".new") end end
+    return false, err
+  end
   local index = {}
   for _, t in ipairs(targets) do
     local old = M.read(t.path)
     if old then
-      M.write(backup .. "/" .. t.name, old)
+      local ok, err = M.write(backup .. "/" .. t.name, old)
+      if not ok then return giveUp(err) end
       index[#index + 1] = { name = t.name, path = t.path }
     end
-    if not M.write(t.path .. ".new", contents[t.name]) then return false, "cannot write " .. t.path end
+    local ok, err = M.write(t.path .. ".new", contents[t.name])
+    if not ok then return giveUp("cannot write " .. t.path .. ": " .. tostring(err)) end
   end
-  M.write(backup .. "/index", textutils.serialize({ version = M.installedVersion(), files = index }))
+  local okIndex, errIndex = M.write(backup .. "/index", textutils.serialize({ version = M.installedVersion(), files = index }))
+  if not okIndex then return giveUp(errIndex) end
   for _, t in ipairs(targets) do
     if fs.exists(t.path) then fs.delete(t.path) end
     fs.move(t.path .. ".new", t.path)

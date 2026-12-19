@@ -81,6 +81,9 @@ print the line you have to add to it (e.g. `shell.run("minerhub")`).
 
 1. Commit the changed programs.
 2. Raise `version` in `manifest.lua` by one (e.g. `version = 1` → `version = 2`) and commit it.
+   `notes` in `manifest.lua` is the "What's new" list the hub shows on its
+   update page (before installing, and once afterwards via **[vN: what's new]**);
+   replace it with the notes of the new version.
 3. Create a release on GitHub with the tag `v2` (Releases → Draft a new
    release → Choose a tag → type `v2` → Create new tag → Publish release).
 
@@ -97,8 +100,8 @@ and continues its job (finished turtles update while they wait).
 ## When a new version has a bug (rollback)
 
 On the hub: **[vN] → [Roll back all to vM]**, press it twice. The hub goes
-back to the version before (it keeps those files, otherwise it downloads
-them from the release on GitHub), **blocks** the bad version and brings all
+back to the version before (it downloads those files from the release on
+GitHub again), **blocks** the bad version and brings all
 hubs, turtles, the keeper and the courier back to that version. Turtles
 drive home first, like for an update, and continue their job.
 
@@ -115,6 +118,11 @@ file with a syntax error is never installed in the first place.
 Commands on any computer: `minerupdate` (show versions), `minerupdate update`,
 `minerupdate rollback` (this computer only), `minerupdate blocked`,
 `minerupdate unblock N`.
+
+A computer has 1 MB of disk space (CC:Tweaked default). During an update
+the hub uses about 740 KB, a turtle about 500 KB. If there is not enough
+room, the update stops with "not enough disk space" and nothing changes;
+delete files you do not need (old programs) and try again.
 
 ## What the hub shows
 
