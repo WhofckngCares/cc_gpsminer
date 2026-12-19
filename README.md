@@ -133,6 +133,50 @@ Commands on any computer: `minerupdate` (show versions), `minerupdate update`,
   next to the hub.
 - **[More] → [Fuel]**: trips home by reason (fuel, full, update, called)
   and how much fuel the turtle takes along.
+- **Storage chests**: how full they are (percent of their slots) on each
+  card ("Chests 63%", orange from 75 %, red from 90 % or when full) and in
+  the turtle's settings ([More]). The turtle notes it whenever it unloads.
+  **[Recheck chests]** there makes the turtle count its chests again (after
+  you added or removed some): when it unloads next, or right away if it
+  waits because they are full.
+
+Unloading fills the lowest chest first and tops up stacks that are not
+full yet: when the bottom chest is full but holds 27 seeds, new seeds go
+onto that stack (up to 64) and only the rest goes into the chest above.
+When a storage chest is full, the turtle also **compacts** it: it merges
+partial stacks of the same item (left over when items were taken out or
+put in by hand) and tries again. With junk dropping on, the turtle throws
+its junk away before every trip home, so no junk ends up in the chests.
+
+## Junk list (`junklist.txt`)
+
+`junklist.txt` in the repository is the junk list of **all** turtles: one
+item per line (`granite` = `minecraft:granite`, other mods with their full
+name), `#` starts a comment. Edit it on GitHub whenever you like; no new
+version is needed. minerhub reads it from the branch at every update check
+(once an hour, or **[vN] → [Check now]**) and hands it to the turtles; they
+keep it across updates. Each turtle can still add its own items (its junk
+list on minerhub or `[J]unk` on the turtle); those come on top. An empty
+file means no shared junk; without the file every turtle uses its own list
+as before. This costs one more GitHub request per check.
+
+## Finding turtles
+
+A turtle whose chunk is no longer loaded stops (it sleeps until a player
+comes near, then carries on). The hub keeps every card, also across a
+restart:
+
+- **Finished** cards show where the turtle parked (its home), with [Find].
+  When a turtle finishes, it keeps its home chunk loaded until a hub has
+  confirmed the "Finished" card (at most `DONE_LOADED_SECONDS`, 2 minutes),
+  so a hub that is on and in range always gets it.
+- **OFFLINE** cards show where the turtle was last heard of, with [Find].
+  If its area is finished, the card shows its home instead ("At home?"),
+  because finished turtles park there.
+- A turtle of an area the hub knows but has no card for (it finished
+  while the hub was off) gets a card at its home.
+
+[x] on an offline or finished card removes it for good.
 
 ## Fuel
 

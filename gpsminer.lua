@@ -113,6 +113,8 @@ local CLAIM_WAIT           = 3     -- seconds to wait for objections after takin
 local KEEPER_PATIENCE      = 600   -- seconds to wait for a silent chunk keeper before going on without it
 local ANNOUNCE_WHEN_DONE   = true  -- after finishing (or getting stuck) keep telling minerhub where
                                    -- the turtle is, until a key is pressed on the turtle
+local DONE_LOADED_SECONDS  = 120   -- when done: keep the home chunk loaded until minerhub has
+                                   -- confirmed the "Finished" card, at most this long
 local BURN_BONUS_FUEL      = true  -- burn mined leaf litter, sticks, saplings, dead bushes as extra
                                    -- fuel instead of carrying them home (never the fuel slot)
 local CHUNK                = 16
@@ -165,6 +167,8 @@ local FILLER = {
 -- Items that are thrown away when "junk" is switched on. This is only the
 -- starting list: change it on the turtle's screen ([J]unk) or in minerhub.
 -- The changed list is kept in JUNK_FILE and used for new jobs, too.
+-- With junklist.txt in the GitHub repository (minerhub hands it out), that
+-- list counts for every turtle and the turtle's own list only adds items.
 local DEFAULT_JUNK = {
   "minecraft:cobblestone", "minecraft:cobbled_deepslate", "minecraft:stone", "minecraft:dirt",
   "minecraft:gravel", "minecraft:andesite", "minecraft:diorite", "minecraft:granite",
@@ -172,6 +176,7 @@ local DEFAULT_JUNK = {
   "minecraft:snowball", "minecraft:leaf_litter",
 }
 local JUNK_FILE = "/gpsminer_junk.txt"
+local SHARED_JUNK_FILE = "/.minerupdate/junklist" -- from minerhub (junklist.txt on GitHub)
 
 if not turtle then error("gpsminer has to run on a turtle.", 0) end
 
@@ -889,6 +894,52 @@ function F.keptSlots()
   return keep
 end
 
+-- The shared junk list { rev, list, at } or nil (kept across updates).
+local sharedJunk, sharedJunkRead = nil, false
+function F.sharedJunk()
+  if not sharedJunkRead then
+    sharedJunkRead = true
+    local f = fs.exists(SHARED_JUNK_FILE) and fs.open(SHARED_JUNK_FILE, "r")
+    local t = f and textutils.unserialize(f.readAll())
+    if f then f.close() end
+    if type(t) == "table" and type(t.list) == "table" and type(t.rev) == "string" then sharedJunk = t end
+  end
+  return sharedJunk
+end
+
+-- minerhub sends the shared junk list (junklist.txt on GitHub).
+function F.onJunkList(msg)
+  if type(msg.list) ~= "table" or type(msg.rev) ~= "string" then return end
+  local old = F.sharedJunk()
+  if old and old.rev == msg.rev then return end
+  local list = {}
+  for _, name in ipairs(msg.list) do
+    if type(name) == "string" and name:match("^[%w_%-%.]+:[%w_%-%./]+$") then list[#list + 1] = name end
+  end
+  sharedJunk = { rev = msg.rev, list = list, at = msg.at }
+  if not fs.exists("/.minerupdate") then fs.makeDir("/.minerupdate") end
+  local f = fs.open(SHARED_JUNK_FILE, "w")
+  f.write(textutils.serialize(sharedJunk))
+  f.close()
+  if not old then
+    -- the first shared list: the turtle's own list keeps only what the
+    -- player added to the built-in list (the rest comes from GitHub now)
+    local own = S and S.junkList or F.loadJunkList()
+    local builtIn, inShared, extra = {}, {}, {}
+    for _, name in ipairs(DEFAULT_JUNK) do builtIn[name] = true end
+    for _, name in ipairs(list) do inShared[name] = true end
+    for _, name in ipairs(own) do
+      if not builtIn[name] and not inShared[name] then extra[#extra + 1] = name end
+    end
+    if S then S.junkList = extra F.save() end
+    local jf = fs.open(JUNK_FILE, "w")
+    jf.write(textutils.serialize(extra))
+    jf.close()
+  end
+  print(("Junk list from minerhub: %d items."):format(#list))
+  if S then sendStatus() end
+end
+
 function F.loadJunkList()
   if fs.exists(JUNK_FILE) then
     local f = fs.open(JUNK_FILE, "r")
@@ -897,6 +948,7 @@ function F.loadJunkList()
     if type(list) == "table" then return list end
   end
   local list = {}
+  if F.sharedJunk() then return list end -- the shared list has the rest
   for i, name in ipairs(DEFAULT_JUNK) do list[i] = name end
   return list
 end
@@ -909,6 +961,10 @@ end
 
 function F.isJunk(name)
   for _, junk in ipairs(S.junkList or DEFAULT_JUNK) do
+    if junk == name then return true end
+  end
+  local shared = F.sharedJunk()
+  for _, junk in ipairs(shared and shared.list or {}) do
     if junk == name then return true end
   end
   return false
@@ -1367,6 +1423,7 @@ function F.countStorageChests(dig)
     sleep(0.1) -- give the peripheral of the new chest time to attach
     if not F.inventoryInFront() then break end
     count = count + 1
+    if S then F.noteChestFill(count) end
     if count >= MAX_STORAGE_CHESTS then break end
     if not F.move("up", { noDig = true }) then
       local found, block = turtle.inspectUp()
@@ -1383,27 +1440,145 @@ function F.countStorageChests(dig)
   return math.max(count, 1), blocker
 end
 
+-- Notes how full the storage chest in front is (S.storeFill[level] =
+-- { used, size } in slots; shown on minerhub).
+function F.noteChestFill(level)
+  local chest = peripheral.wrap("front")
+  if not (chest and chest.list and chest.size) then return end
+  local okSize, size = pcall(chest.size)
+  local okList, items = pcall(chest.list)
+  if not (okSize and okList and type(size) == "number" and type(items) == "table") then return end
+  local used = 0
+  for _ in pairs(items) do used = used + 1 end
+  S.storeFill = S.storeFill or {}
+  S.storeFill[level] = { used = used, size = size }
+end
+
+-- Merges partial stacks of the same item in the chest in front, so slots
+-- become free. (Items dropped in are added to existing stacks anyway; partial
+-- stacks come from items taken out or put in by hand.) Returns the number
+-- of slots freed.
+function F.compactChest()
+  local chest = peripheral.wrap("front")
+  if not (chest and chest.list and chest.pushItems) then return 0 end
+  local ok, items = pcall(chest.list)
+  if not ok or type(items) ~= "table" then return 0 end
+  local name = peripheral.getName(chest)
+  -- partial stacks per kind of item (name + nbt)
+  local groups = {}
+  for slot, item in pairs(items) do
+    local key = item.name .. "|" .. tostring(item.nbt)
+    groups[key] = groups[key] or {}
+    table.insert(groups[key], slot)
+  end
+  local freed = 0
+  for _, slots in pairs(groups) do
+    if #slots > 1 then
+      table.sort(slots)
+      local okD, detail = pcall(chest.getItemDetail, slots[1])
+      local max = okD and type(detail) == "table" and detail.maxCount or 64
+      local partial = {}
+      for _, slot in ipairs(slots) do
+        if items[slot].count < max then partial[#partial + 1] = slot end
+      end
+      -- fill the first partial stacks from the last ones
+      local first, last = 1, #partial
+      while first < last do
+        local to, from = partial[first], partial[last]
+        local room = max - items[to].count
+        if room <= 0 then
+          first = first + 1
+        else
+          local okP, moved = pcall(chest.pushItems, name, from, room, to)
+          moved = okP and moved or 0
+          if moved <= 0 then break end
+          items[to].count = items[to].count + moved
+          items[from].count = items[from].count - moved
+          if items[from].count <= 0 then
+            freed = freed + 1
+            last = last - 1
+          end
+        end
+      end
+    end
+  end
+  return freed
+end
+
+-- Drops into the chest in front; when it is full, compacts the chest first
+-- and tries again. Notes how full the chest is.
+function F.dropInto(keep, level)
+  local done = F.dropAllHere(keep)
+  if not done then
+    local freed = F.compactChest()
+    if freed > 0 then
+      print(("Compacted storage chest %d: %d slot(s) free."):format(level, freed))
+      done = F.dropAllHere(keep)
+    end
+  end
+  F.noteChestFill(level)
+  return done
+end
+
+-- Counts the storage chests again (minerhub [Recheck chests]): climbs the
+-- whole column, notes how full each chest is. Chests can be added or
+-- removed by the player at any time.
+function F.recheckStorage()
+  S.recheckStorage = nil
+  F.setStatus("Checking the storage chests")
+  local need = 2 * MAX_STORAGE_CHESTS
+  if not F.unlimitedFuel() and turtle.getFuelLevel() < need then
+    F.refuelFromSlot(need)
+    if turtle.getFuelLevel() < need then F.fuelFromSideChests(need) end
+  end
+  F.face(F.backDir())
+  local count = 0
+  S.storeFill = {}
+  while count < MAX_STORAGE_CHESTS do
+    sleep(0.1) -- give the peripheral of a new chest time to attach
+    if not F.inventoryInFront() then break end
+    count = count + 1
+    F.noteChestFill(count)
+    if count >= MAX_STORAGE_CHESTS or not F.move("up", { noDig = true }) then break end
+  end
+  while pos.y > S.home.y do F.mustMove("down", { noDig = true }) end
+  S.storageLevels = math.max(count, 1)
+  F.save()
+  local used, size = F.storageFill()
+  print(("Storage: %d chest(s)%s."):format(count, size > 0 and (", " .. math.floor(100 * used / size + 0.5) .. "% full") or ""))
+  sendStatus()
+end
+
+-- Slots used / slots in all known storage chests (0, 0 if unknown).
+function F.storageFill()
+  local used, size = 0, 0
+  for level, f in pairs(S.storeFill or {}) do
+    if level <= S.storageLevels then used, size = used + f.used, size + f.size end
+  end
+  return used, size
+end
+
+-- Drops everything (but `keep`) into the chest in front. Every slot is
+-- tried, also after one did not fit: a full chest still takes items that
+-- top up a stack of the same kind in it (27 seeds + 37 more), so stacks are
+-- filled before a new one is started in the chest above. Returns true if
+-- nothing is left.
 function F.dropAllHere(keep)
+  local all = true
   for slot = 1, LAST_STORAGE_SLOT do
     if not keep[slot] and turtle.getItemCount(slot) > 0 then
       turtle.select(slot)
       turtle.drop()
-      if turtle.getItemCount(slot) > 0 then
-        turtle.select(1)
-        return false
-      end
+      if turtle.getItemCount(slot) > 0 then all = false end
     end
   end
   if F.wrongInFuelSlot() or (turtle.getItemCount(FUEL_SLOT) > 0 and not F.slotHasFuel(FUEL_SLOT)) then
     turtle.select(FUEL_SLOT)
     turtle.drop()
-    if turtle.getItemCount(FUEL_SLOT) > 0 then
-      turtle.select(1)
-      return false
-    end
+    if turtle.getItemCount(FUEL_SLOT) > 0 then all = false end
   end
   turtle.select(1)
-  return true
+  return all
 end
 
 -- Unloads into the storage chests, bottom one first. Keeps torches and one
@@ -1427,10 +1602,11 @@ function F.unload(everything)
   F.burnBonusFuel()
   local keep = everything and {} or F.keptSlots()
   local warned, attempt, noFuel = false, 0, false
+  if S.recheckStorage then F.recheckStorage() end
   while true do
     attempt = attempt + 1
     F.face(F.backDir())
-    local done = F.inventoryInFront() and F.dropAllHere(keep)
+    local done = F.inventoryInFront() and F.dropInto(keep, 1)
     local climb = attempt == 1 or attempt % 6 == 0
     if climb and not done then
       noFuel = not F.fuelForClimb()
@@ -1448,7 +1624,7 @@ function F.unload(everything)
         F.save()
         print(("Found another storage chest (%d now)."):format(level))
       end
-      done = F.dropAllHere(keep)
+      done = F.dropInto(keep, level)
     end
     while pos.y > S.home.y do F.mustMove("down", { noDig = true }) end
     if done then
@@ -1467,7 +1643,11 @@ function F.unload(everything)
       F.setStatus("Storage chests full!", true)
       warned = "full"
     end
-    sleep(10)
+    sendStatus()
+    for _ = 1, 10 do
+      sleep(1)
+      if S.recheckStorage then F.recheckStorage() attempt = 0 break end
+    end
   end
 end
 
@@ -1783,10 +1963,12 @@ function F.service(target)
 end
 
 -- Before a longer trip: go home first if fuel or space would run out.
--- Counts a trip home by its reason (shown on minerhub).
+-- Counts a trip home by its reason (shown on minerhub). Junk is thrown
+-- away first (in the area), so it does not end up in the storage chests.
 function F.countTrip(reason)
   S.tripsBy = S.tripsBy or {}
   S.tripsBy[reason] = (S.tripsBy[reason] or 0) + 1
+  if S.junk and F.inArea(pos.x, pos.y, pos.z) then F.dropJunk() end
 end
 
 function F.prepareTrip(t)
@@ -2640,6 +2822,7 @@ function F.statusMessage()
     fuelChests = S and S.fuelChests or nil,
     update = F.updateState and F.updateState.text or nil,
     rolledBack = F.rollbackNote(),
+    junkRev = F.sharedJunk() and F.sharedJunk().rev or nil, takesJunkList = true,
   }
   if pos and S then msg.facing = S.facing end
   if S then
@@ -2658,6 +2841,8 @@ function F.statusMessage()
     msg.tripsBy   = S.tripsBy
     msg.fuelTarget = S.fuelTarget
     msg.fuelName  = S.fuelName
+    local used, size = F.storageFill()
+    if size > 0 then msg.storage = { used = used, size = size, chests = S.storageLevels } end
     msg.elapsed   = os.epoch("utc") - S.startTime
     msg.torches   = torchCount
     msg.junkList  = S.junkList
@@ -2676,6 +2861,7 @@ sendStatus = function()
     -- finished, restarted after an update: the saved last status
     local msg = F.finishedMsg
     msg.version, msg.proto, msg.update, msg.rolledBack = VERSION, PROTO, F.updateState.text, F.rollbackNote()
+    msg.junkRev, msg.takesJunkList = F.sharedJunk() and F.sharedJunk().rev or nil, true
     pcall(rednet.broadcast, msg, PROTOCOL)
     return
   end
@@ -2751,6 +2937,10 @@ function F.handleCommand(msg)
     elseif msg.action == "leave" then
       S.leave, S.hold = true, nil
       F.reply("The turtle leaves the area and goes home.", msg.id)
+    elseif msg.action == "recheck" then
+      S.recheckStorage = true
+      F.save()
+      F.reply("Recounts the storage chests when it unloads next (now, if it waits for room).", msg.id)
     elseif msg.action == "set" and type(msg.values) == "table" then
       local v, done = msg.values, {}
       if v.junk ~= nil then
@@ -2939,8 +3129,9 @@ function F.junkEditor()
     if pages > 1 then answers[#answers + 1] = { "n", ("Next page (%d/%d)"):format(page, pages), { "next" } } end
     answers[#answers + 1] = { "j", S.junk and "Switch junk dropping OFF" or "Switch junk dropping ON", { "toggle" } }
     answers[#answers + 1] = { "b", "Back", { "back" } }
-    local choice = F.choose("Junk list", ("Junk dropping is %s. These items get thrown away.")
-      :format(S.junk and "ON" or "OFF"), answers)
+    local shared = F.sharedJunk()
+    local choice = F.choose("Junk list", ("Junk dropping is %s. These items get thrown away%s.")
+      :format(S.junk and "ON" or "OFF", shared and (", and %d from junklist.txt (GitHub)"):format(#shared.list) or ""), answers)
     local what = choice[1]
     if what == "back" then return end
     if what == "next" then page = page % pages + 1 end
@@ -3020,6 +3211,10 @@ function F.listener()
       F.onUpdateRequest(p1, p2.version)
     elseif event == "rednet_message" and p3 == UPDATE_PROTOCOL and type(p2) == "table" and p2.type == "rollback" then
       F.onRollback(p1, p2)
+    elseif event == "rednet_message" and p3 == UPDATE_PROTOCOL and type(p2) == "table" and p2.type == "junklist" then
+      F.onJunkList(p2)
+    elseif event == "rednet_message" and p3 == UPDATE_PROTOCOL and type(p2) == "table" and p2.type == "finishedSeen" then
+      if F.finishedAt and p2.at == F.finishedAt then F.finishSeen = true end -- minerhub has the card
     elseif event == "rednet_message" and p3 == AREA_PROTOCOL and type(p2) == "table" then
       if p2.type == "areaRequest" and S then
         rednet.send(p1, { type = "area", area = S.area, proto = PROTO }, AREA_PROTOCOL)
@@ -3235,7 +3430,7 @@ function F.startJob(area, home, junk)
   S.junkList = F.loadJunkList()
   pos = S.pos
   area.homes = area.homes or {}
-  area.homes[ID] = { x = home.x, y = home.y, z = home.z, facing = home.facing }
+  area.homes[ID] = { x = home.x, y = home.y, z = home.z, facing = home.facing, label = os.getComputerLabel() }
   F.setupArea()
   F.save()
   F.installStartup()
@@ -3464,7 +3659,6 @@ function F.finish(ok, err)
   local homeOk, homeErr = pcall(F.goHome)
   if homeOk then
     pcall(F.unload, ok)
-    F.releaseChunks() -- stopped at home: the chunk keeper can unload everything
     pcall(F.face, S.home.facing)
     if ok then
       local total, done = F.countChunks(S.area)
@@ -3485,10 +3679,19 @@ function F.finish(ok, err)
     F.setStatus("Stuck: " .. tostring(homeErr), true)
   end
   F.finishedAt = os.epoch("utc")
-  sendStatus()
-  -- the last message: minerhub keeps it on the card, so send it once more
-  sleep(1)
-  sendStatus()
+  -- the last message: minerhub keeps it on the card (with the position).
+  -- The chunk stays loaded until a hub has confirmed it; then the chunk
+  -- keeper may unload everything (the turtle sleeps until a player comes).
+  local until_ = os.clock() + DONE_LOADED_SECONDS
+  F.finishSeen = nil
+  repeat
+    sendStatus()
+    for _ = 1, 5 do
+      if F.finishSeen then break end
+      sleep(1)
+    end
+  until F.finishSeen or os.clock() > until_
+  if homeOk then F.releaseChunks() end
   -- back to the normal terminal, with the last messages
   workScreen = false
   term.setBackgroundColour(colours.black)
@@ -3551,6 +3754,7 @@ function F.finishedMode()
       local _, sender, m, protocol = os.pullEvent("rednet_message")
       if protocol == UPDATE_PROTOCOL and type(m) == "table" and m.type == "update" then F.onUpdateRequest(sender, m.version) end
       if protocol == UPDATE_PROTOCOL and type(m) == "table" and m.type == "rollback" then F.onRollback(sender, m) end
+      if protocol == UPDATE_PROTOCOL and type(m) == "table" and m.type == "junklist" then F.onJunkList(m) end
     end
   end
   parallel.waitForAny(announce, updates, F.waitFinished)

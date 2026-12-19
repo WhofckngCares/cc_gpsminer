@@ -1,0 +1,25 @@
+# Junk list for all mining turtles (gpsminer).
+# Items on this list are thrown away while mining, if "Throw away junk" is
+# switched on for a turtle. One item per line; "granite" means
+# "minecraft:granite", items of other mods need their full name
+# (e.g. "create:limestone"). Lines starting with # are comments.
+#
+# Changes count without a new version: minerhub reads this file from the
+# branch at every update check (once an hour, or [vN] -> [Check now]) and
+# hands it to the turtles. Each turtle can add its own items on top (its
+# junk list on minerhub or on the turtle). An empty file = no shared junk.
+
+cobblestone
+cobbled_deepslate
+stone
+dirt
+gravel
+andesite
+diorite
+granite
+tuff
+calcite
+deepslate
+netherrack
+snowball
+leaf_litter

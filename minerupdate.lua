@@ -195,6 +195,64 @@ function M.url(cfg, ref, file)
   return ("https://raw.githubusercontent.com/%s/%s/%s%s"):format(cfg.repo, ref, folder, file)
 end
 
+------------------------------------------------------------------ shared junk list
+-- junklist.txt in the repository (on the branch, not a release: changes
+-- count right away, no new version needed). One item per line, "# ..." is
+-- a comment, "granite" means "minecraft:granite".
+local JUNK_FILE = DIR .. "/junklist"
+
+function M.parseJunkList(text)
+  if type(text) ~= "string" then return nil, "empty" end
+  if text:sub(1, 15):lower():find("<!doctype") or text:sub(1, 6):lower() == "<html>" then return nil, "a web page, not a list" end
+  local list, seen = {}, {}
+  for line in (text .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+    line = line:gsub("#.*$", ""):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    if line ~= "" then
+      if not line:find(":") then line = "minecraft:" .. line end
+      if not line:match("^[%w_%-%.]+:[%w_%-%./]+$") then return nil, "bad item name in junklist.txt: " .. line end
+      if not seen[line] then seen[line] = true list[#list + 1] = line end
+    end
+  end
+  if #list > 500 then return nil, "junklist.txt has more than 500 items" end
+  return list
+end
+
+-- A short fingerprint of a list (to see whether a turtle has the newest).
+function M.listRev(list)
+  local h = 5381
+  for _, name in ipairs(list) do
+    for i = 1, #name do h = (h * 33 + name:byte(i)) % 4294967296 end
+    h = (h * 33 + 10) % 4294967296
+  end
+  return ("%d:%x"):format(#list, h)
+end
+
+-- Downloads junklist.txt. Returns the list, or nil and why ("none" if the
+-- repository has no such file).
+function M.fetchJunkList()
+  local cfg = M.config()
+  if not cfg then return nil, "no repository set" end
+  local s, err = M.httpGet(M.url(cfg, cfg.branch or "main", "junklist.txt"))
+  if not s then
+    if tostring(err):find("404") then return nil, "none" end
+    return nil, err
+  end
+  return M.parseJunkList(s)
+end
+
+-- The shared list kept on this computer: { rev, list, at } or nil.
+function M.sharedJunk()
+  local t = textutils.unserialize(M.read(JUNK_FILE) or "")
+  if type(t) == "table" and type(t.list) == "table" and type(t.rev) == "string" then return t end
+  return nil
+end
+
+function M.saveSharedJunk(list, at)
+  local t = { rev = M.listRev(list), list = list, at = at or os.epoch("utc") }
+  M.write(JUNK_FILE, textutils.serialize(t))
+  return t
+end
+
 -- Asks minerhub for a file of a version (it keeps a copy of all files).
 function M.askHub(hub, file, version)
   if not hub or not rednet then return nil, "no hub" end

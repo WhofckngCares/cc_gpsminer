@@ -152,11 +152,12 @@ local function loadData()
       if type(t) == "number" and t > cutoff then removed[id] = t end
     end
   end
-  -- finished turtles (their cards show where they stand)
+  -- the cards (finished turtles show where they stand, others where they
+  -- were last heard of)
   if type(data) == "table" and type(data.parked) == "table" then
     for id, p in pairs(data.parked) do
       if type(p) == "table" and type(p.msg) == "table" and p.msg.label then
-        turtles[id] = { msg = p.msg, seen = p.seen or 0 }
+        turtles[id] = { msg = p.msg, seen = p.seen or 0, wasOffline = true }
       end
     end
   end
@@ -166,10 +167,32 @@ local function isParked(entry)
   return entry.msg.phase == "done" or entry.msg.phase == "left"
 end
 
+-- A turtle of an area this hub has no card for (it finished or went quiet
+-- while the hub was off, and its chunk is not loaded): a card at its home,
+-- where finished turtles park. Replaced as soon as the turtle reports.
+local function cardsFromHomes()
+  local added = false
+  for aid, a in pairs(areas) do
+    for id, h in pairs(type(a.homes) == "table" and a.homes or {}) do
+      if type(id) == "number" and not turtles[id] and not removed[id] and type(h) == "table" and h.x then
+        turtles[id] = { seen = 0, wasOffline = true, msg = {
+          label = type(h.label) == "string" and h.label or ("Turtle #" .. id),
+          status = "Not heard from by this hub - probably at its home", placeholder = true,
+          x = h.x, y = h.y, z = h.z, facing = h.facing, home = h, areaId = aid, areaName = a.name,
+          version = VERSION, proto = PROTO } }
+        added = true
+      end
+    end
+  end
+  if added then dirty = true end
+end
+
 local function saveData()
+  -- all cards: finished ones and the last message of the others (an
+  -- offline turtle's card still shows where it was after a restart)
   local parked = {}
   for id, entry in pairs(turtles) do
-    if isParked(entry) then parked[id] = { msg = entry.msg, seen = entry.seen } end
+    parked[id] = { msg = entry.msg, seen = entry.seen }
   end
   local f = fs.open(DATA_FILE, "w")
   f.write(textutils.serialize({ areas = areas, parked = parked, removed = removed }))
@@ -432,6 +455,23 @@ local function ring(kind)
   if kind == "alarm" then speaker.playNote("bell", 3, 18) else speaker.playNote("chime", 3, 12) end
 end
 
+-- Where to look for a turtle: its position, or for a silent turtle whose
+-- area is finished its home (finished turtles park there). Returns x, y, z,
+-- atHome (a guess) or nil.
+local function whereIs(entry, now, offline)
+  local msg = entry.msg
+  if offline and not (msg.phase == "done" or msg.phase == "left") and type(msg.home) == "table" and msg.home.x then
+    local a = msg.areaId and areas[msg.areaId]
+    if msg.placeholder then return msg.home.x, msg.home.y, msg.home.z, true end
+    if a then
+      local total, done = countChunks(a)
+      if total > 0 and done == total then return msg.home.x, msg.home.y, msg.home.z, true end
+    end
+  end
+  if msg.x then return msg.x, msg.y, msg.z, false end
+  return nil
+end
+
 local function isOffline(entry, now)
   return (now - entry.seen) / 1000 > OFFLINE_AFTER and entry.msg.phase ~= "done" and entry.msg.phase ~= "left"
 end
@@ -557,6 +597,20 @@ end
 
 local areaSummary -- set below (needs the fuel chests)
 
+-- How full the storage chests of a turtle are, in percent of their slots
+-- (nil if not known yet). The turtle notes it whenever it unloads.
+local function storagePercent(msg)
+  local st = type(msg.storage) == "table" and msg.storage
+  if not st or not st.size or st.size <= 0 then return nil end
+  return math.floor(100 * st.used / st.size + 0.5)
+end
+
+local function storageColour(msg, pct)
+  if tostring(msg.status):find("^Storage chests full") or (pct and pct >= 90) then return c(colours.red, colours.white) end
+  if pct and pct >= 75 then return c(colours.orange, colours.white) end
+  return colours.white
+end
+
 -- Like "3h10", or a range "2h40-3h40" while the estimate is rough.
 local function etaText(secs, rel)
   if not secs then return "?" end
@@ -646,7 +700,8 @@ local function drawCard(x, y, w, id, now)
   local xKey = "x" .. id
   local confirming = confirm[xKey] and os.epoch("utc") < confirm[xKey]
   button(x + w - (confirming and 13 or 3), y, "[x]", xKey, titleBg, twice(xKey, function()
-    if isParked(entry) then removed[id] = os.epoch("utc") end
+    -- finished or offline: it stays away (also not brought back from its home)
+    if isParked(entry) or isOffline(entry, os.epoch("utc")) then removed[id] = os.epoch("utc") end
     turtles[id] = nil
     dirty = true
   end))
@@ -674,13 +729,14 @@ local function drawCard(x, y, w, id, now)
   if not offline and msg.phase ~= "done" then elapsed = elapsed + ago * 1000 end
   local hours = math.max((msg.elapsed or 0) / 3600000, 1 / 60)
   line(2, spread("Area " .. (msg.areaName or "?"), ("%d/%d"):format(msg.chunksDone or 0, msg.chunks or 0), w))
-  line(3, spread("Layer " .. (msg.layer or 0), "Mined " .. short(msg.mined or 0), w))
+  line(3, spread("Layer " .. (msg.layer or 0), ("Mined %s %s/h"):format(short(msg.mined or 0), short((msg.mined or 0) / hours)), w))
   local fuelLow = type(msg.fuel) == "number" and msg.fuel < 500
   local left = fuelLeft(msg)
   if left and left < 1800 then fuelLow = true end
   line(4, spread(fuelText(msg), ("T%d Inv %d"):format(msg.torches or 0, msg.slots or 0), w),
     fuelLow and c(colours.red, colours.white) or colours.white)
-  line(5, spread("Time " .. duration(elapsed), short((msg.mined or 0) / hours) .. "/h", w))
+  local pct = storagePercent(msg)
+  line(5, spread("Time " .. duration(elapsed), pct and ("Chests %d%%"):format(pct) or "", w), storageColour(msg, pct))
   local sum = msg.areaId and areaSummary(msg.areaId, now)
   bar(x, y + 6, w, (msg.chunks or 0) > 0 and (msg.chunksDone or 0) / msg.chunks or 0,
     sum and sum.eta and (" ~" .. hm(sum.eta)) or nil)
@@ -695,6 +751,14 @@ local function drawCard(x, y, w, id, now)
     end
     line(7, where, c(colours.lightBlue, colours.white))
     if msg.x then button(x + w - 6, y + 7, "[Find]", "find" .. id, c(colours.cyan, colours.grey), function() openFind(id) end) end
+    return
+  end
+  local wx, wy, wz, atHome = whereIs(entry, now, offline)
+  if offline and wx then
+    -- where it was last heard of (an unloaded chunk: it sleeps there); a
+    -- turtle of a finished area is probably at its home
+    line(7, (atHome and "At home? %d %d %d" or "Last seen at %d %d %d"):format(wx, wy, wz), c(colours.lightBlue, colours.white))
+    button(x + w - 6, y + 7, "[Find]", "find" .. id, c(colours.cyan, colours.grey), function() openFind(id) end)
     return
   end
   if (entry.request and entry.request ~= msg.hold) or entry.action then
@@ -730,7 +794,8 @@ local function drawCardSmall(x, y, w, id, now)
   local xKey = "x" .. id
   local confirming = confirm[xKey] and os.epoch("utc") < confirm[xKey]
   button(x + w - (confirming and 13 or 3), y, "[x]", xKey, titleBg, twice(xKey, function()
-    if isParked(entry) then removed[id] = os.epoch("utc") end
+    -- finished or offline: it stays away (also not brought back from its home)
+    if isParked(entry) or isOffline(entry, os.epoch("utc")) then removed[id] = os.epoch("utc") end
     turtles[id] = nil
     dirty = true
   end))
@@ -763,8 +828,15 @@ local function drawCardSmall(x, y, w, id, now)
   local fuelLow = type(msg.fuel) == "number" and msg.fuel < 500
   local left = fuelLeft(msg)
   if left and left < 1800 then fuelLow = true end
-  line(2, spread(fuelText(msg), ("Inv %d"):format(msg.slots or 0), w),
-    fuelLow and c(colours.red, colours.white) or colours.white)
+  local pct = storagePercent(msg)
+  line(2, spread(fuelText(msg), pct and ("Ch %d%%"):format(pct) or ("Inv %d"):format(msg.slots or 0), w),
+    fuelLow and c(colours.red, colours.white) or (pct and pct >= 90) and c(colours.red, colours.white) or colours.white)
+  local wx, wy, wz, atHome = whereIs(entry, now, offline)
+  if offline and wx then
+    line(3, ((atHome and "Home " or "Last ") .. "%d %d %d"):format(wx, wy, wz), c(colours.lightBlue, colours.white))
+    button(x + w - 6, y + 3, "[Find]", "find" .. id, c(colours.cyan, colours.grey), function() openFind(id) end)
+    return
+  end
   if (entry.request and entry.request ~= msg.hold) or entry.action then
     line(3, "Sending command ...", c(colours.yellow, colours.lightGrey))
     return
@@ -1055,6 +1127,14 @@ local function drawTurtle(w, h, now)
   local bx = button(col, y, "[-]", "chests-", c(colours.grey, colours.grey), function() view.chests = math.max(1, view.chests - 1) end)
   text(bx, y, ("%2d"):format(view.chests), view.chests ~= msg.chests and c(colours.yellow, colours.white) or colours.white)
   button(bx + 3, y, "[+]", "chests+", c(colours.grey, colours.grey), function() view.chests = math.min(MAX_CHESTS, view.chests + 1) end)
+  y = y + 1
+  -- how full they are, and recount them (chests added or removed)
+  local pct, st = storagePercent(msg), msg.storage
+  text(2, y, fit(pct and (compact and "%d%% (%d/%d)" or "%d%% full (%d of %d slots)"):format(pct, st.used, st.size)
+    or (compact and "Fill ?" or "Fill: not known yet"), compact and w - 12 or 27), storageColour(msg, pct))
+  button(compact and w - 9 or 30, y, compact and "[Recheck]" or "[Recheck chests]", "recheck", c(colours.cyan, colours.grey), function()
+    sendAction(id, "recheck")
+  end)
   y = y + 2
 
   local changed = view.junk ~= (msg.junk == true) or view.chests ~= msg.chests
@@ -1276,8 +1356,13 @@ local function drawJunk(w, h, now)
     for _, n in ipairs(list) do if n == name then return true end end
     return false
   end
-  text(2, 2, fit(("Junk dropping is %s (change it under [More])."):format(msg.junk and "ON" or "OFF"), w - 2),
-    c(colours.lightGrey, colours.lightGrey))
+  local shared = U and U.sharedJunk()
+  local note = ("Junk dropping is %s (change it under [More])."):format(msg.junk and "ON" or "OFF")
+  if shared then
+    note = (compact and "Junk %s, +%d from GitHub" or "Junk dropping %s. Plus %d items from junklist.txt (GitHub).")
+      :format(msg.junk and "ON" or "OFF", #shared.list)
+  end
+  text(2, 2, fit(note, w - 2), c(colours.lightGrey, colours.lightGrey))
 
   -- the list, in columns, with a remove button per item
   local colWidth = 26
@@ -1650,6 +1735,42 @@ local function checkForUpdate()
   end
 end
 
+-- The shared junk list (junklist.txt on GitHub): fetched with every update
+-- check, handed to all turtles and other hubs. Turtles add their own items.
+local junkInfo = { lastOffer = 0 } -- state ("ok", "none", or an error), checked
+local function checkJunkList()
+  local list, err = U.fetchJunkList()
+  junkInfo.checked = os.epoch("utc")
+  if list then
+    local own = U.sharedJunk()
+    if not own or own.rev ~= U.listRev(list) then
+      U.saveSharedJunk(list)
+      junkInfo.lastOffer = 0 -- hand it out right away
+    end
+    junkInfo.state = "ok"
+  else
+    junkInfo.state = err
+  end
+end
+
+local function offerJunk(now)
+  if not U or now - junkInfo.lastOffer < 30000 then return end
+  local shared = U.sharedJunk()
+  if not shared then return end
+  local needed = false
+  for _, e in pairs(turtles) do
+    local msg = e.msg
+    if msg.takesJunkList and not isOffline(e, now) and msg.junkRev ~= shared.rev then needed = true end
+  end
+  for _, hub in pairs(otherHubs) do
+    if (now - hub.seen) < 3 * ROLLOUT_EVERY * 1000 and hub.junkRev ~= shared.rev and (hub.junkAt or 0) < shared.at then needed = true end
+  end
+  if needed then
+    rednet.broadcast({ type = "junklist", rev = shared.rev, list = shared.list, at = shared.at }, UPDATE_PROTOCOL)
+    junkInfo.lastOffer = now
+  end
+end
+
 -- Offers the hub's version to older turtles and the keeper (they fetch the
 -- files from the hub).
 local function offerUpdate(now)
@@ -1714,8 +1835,9 @@ end
 local function helloHubs(now)
   if now - updateInfo.lastHello < ROLLOUT_EVERY * 1000 then return end
   updateInfo.lastHello = now
+  local shared = U and U.sharedJunk()
   rednet.broadcast({ type = "hub", version = VERSION, label = os.getComputerLabel() or ("Hub #" .. os.getComputerID()),
-    blocked = U and U.blockedList() or nil }, UPDATE_PROTOCOL)
+    blocked = U and U.blockedList() or nil, junkRev = shared and shared.rev, junkAt = shared and shared.at }, UPDATE_PROTOCOL)
   updateInfo.helloCount = (updateInfo.helloCount or 0) + 1
   local cards = cardsMessage()
   if updateInfo.helloCount % 2 == 1 and (next(cards.parked) or next(cards.removed)) then
@@ -1727,7 +1849,8 @@ local function onUpdateMessage(sender, msg)
   if msg.type == "hub" and type(msg.version) == "number" then
     local known = otherHubs[sender]
     local now = os.epoch("utc")
-    otherHubs[sender] = { version = msg.version, label = tostring(msg.label or ("Hub #" .. sender)), seen = now }
+    otherHubs[sender] = { version = msg.version, label = tostring(msg.label or ("Hub #" .. sender)), seen = now,
+      junkRev = msg.junkRev, junkAt = msg.junkAt }
     -- versions another hub rolled back are blocked here too
     if U and type(msg.blocked) == "table" and U.block(msg.blocked) then os.queueEvent("minerhub_redraw") end
     -- a hub that just started or was away (a pocket computer): tell it our
@@ -1739,6 +1862,16 @@ local function onUpdateMessage(sender, msg)
     return
   end
   if msg.type == "cards" then onCards(msg) return end
+  if msg.type == "junklist" and U and type(msg.list) == "table" and type(msg.at) == "number" then
+    -- another hub has a newer shared junk list
+    local own = U.sharedJunk()
+    local list = U.parseJunkList(table.concat(msg.list, "\n"))
+    if list and (not own or msg.at > own.at) and (not own or own.rev ~= U.listRev(list)) then
+      U.saveSharedJunk(list, msg.at)
+      os.queueEvent("minerhub_redraw")
+    end
+    return
+  end
   if msg.type == "rollback" and U and type(msg.to) == "number" then
     U.block(msg.block)
     if (VERSION > msg.to or U.isBlocked(VERSION)) and not updateInfo.busy and not U.isBlocked(msg.to) then
@@ -1804,6 +1937,18 @@ local function drawUpdate(w, h, now)
   if #blocked > 0 then
     y = wrapText(2, y, "Blocked (never installed again): v" .. table.concat(blocked, ", v"), w, c(colours.orange, colours.white), h)
   end
+  -- the shared junk list
+  local shared = U.sharedJunk()
+  local jtext
+  if junkInfo.state == "none" then
+    jtext = "Junk list: no junklist.txt in the repository (each turtle has its own)."
+  elseif shared then
+    jtext = ("Junk list: %d items from junklist.txt%s."):format(#shared.list,
+      (junkInfo.state and junkInfo.state ~= "ok") and (" (last check failed: " .. tostring(junkInfo.state) .. ")") or "")
+  elseif junkInfo.state then
+    jtext = "Junk list: " .. tostring(junkInfo.state)
+  end
+  if jtext then y = wrapText(2, y, jtext, w, c(colours.lightGrey, colours.lightGrey), h) end
   -- machines that went back by themselves after crashes
   local notes = {}
   for _, id in ipairs(sortedTurtles()) do
@@ -1861,11 +2006,12 @@ local function drawFind(w, h, now)
   local msg = entry.msg
   header(w, "Find " .. msg.label, true)
   local x0 = compact and 1 or 2
-  if not msg.x then
+  local tx, ty, tz, atHome = whereIs(entry, now, isOffline(entry, now))
+  if not tx then
     text(x0, 3, "Position unknown.", c(colours.yellow, colours.white))
     return
   end
-  text(x0, 3, fit(("Turtle %d %d %d"):format(msg.x, msg.y, msg.z), w - 9))
+  text(x0, 3, fit((atHome and "Home   %d %d %d" or "Turtle %d %d %d"):format(tx, ty, tz), w - 9))
   local age = math.floor((now - entry.seen) / 1000)
   local ageText = age < 60 and (age .. "s ago") or (duration(now - entry.seen) .. " ago")
   text(w - #ageText, 3, " " .. ageText, isOffline(entry, now) and c(colours.red, colours.white) or c(colours.lightGrey, colours.lightGrey))
@@ -1877,7 +2023,7 @@ local function drawFind(w, h, now)
   else
     text(x0, 4, fit(("You    %d %d %d"):format(me.x, me.y, me.z), w - x0))
   end
-  local dx, dy, dz = msg.x - me.x, msg.y - me.y, msg.z - me.z
+  local dx, dy, dz = tx - me.x, ty - me.y, tz - me.z
   local dist = math.floor(math.sqrt(dx * dx + dz * dz) + 0.5)
   local near = dist <= 2
   if near then
@@ -1922,7 +2068,7 @@ local function drawFind(w, h, now)
       text(mx + col, mz + row, edge or ch, colour)
     end
     if msg.home then mark(msg.home.x, msg.home.z, "H", c(colours.cyan, colours.white)) end
-    mark(msg.x, msg.z, "T", c(colours.lime, colours.white))
+    mark(tx, tz, "T", c(colours.lime, colours.white))
     text(mx, mz, "@", c(colours.yellow, colours.white))
     text(x0, 7, fit("@ you  T turtle  H home", w - x0), c(colours.lightGrey, colours.lightGrey))
     text(x0, ry1 + 1, fit(((compact and "N up, " or "North is up, ") .. "1 char = %d block%s"):format(scale, scale > 1 and "s" or ""), w - x0),
@@ -2088,6 +2234,11 @@ local function onStatus(id, msg)
   if msg.alert and not entry.alarmed then ring("alarm") end
   entry.alarmed = msg.alert or false
   if (msg.phase == "done" or msg.phase == "left") and old and old.phase ~= msg.phase then ring("chime") end
+  -- the turtle keeps its chunk loaded until a hub has its "Finished" card
+  if finishedMsg and msg.finishedAt then
+    rednet.send(id, { type = "finishedSeen", at = msg.finishedAt }, UPDATE_PROTOCOL)
+    dirty = true
+  end
   -- finished cards are saved (and stay after a restart); also their last update
   if (isParked(entry) or (old ~= nil and isParked({ msg = old }))) and parkedChanged(old, msg) then dirty = true end
 
@@ -2119,12 +2270,13 @@ local function onArea(sender, msg)
   elseif msg.type == "area" and msg.proto == PROTO and type(msg.area) == "table" and msg.area.id and type(msg.area.chunks) == "table" then
     local a = areas[msg.area.id]
     if a then
-      if mergeArea(a, msg.area) then dirty = true end
+      if mergeArea(a, msg.area) then dirty = true cardsFromHomes() end
       -- a turtle that missed an edit (it was off) gets the new outline
       if (msg.area.gv or 0) < (a.gv or 0) then rednet.send(sender, { type = "area", area = a, proto = PROTO }, AREA_PROTOCOL) end
     else
       areas[msg.area.id] = msg.area
       dirty = true
+      cardsFromHomes()
     end
   end
 end
@@ -2143,7 +2295,10 @@ local function checkOffline()
   local needsHelp = false
   for _, entry in pairs(turtles) do
     local offline = isOffline(entry, now)
-    if offline and not entry.wasOffline then ring("alarm") end
+    if offline and not entry.wasOffline then
+      if not entry.msg.placeholder then ring("alarm") end
+      dirty = true -- keep its last position
+    end
     entry.wasOffline = offline
     -- no progress: not moved, nothing mined, same status
     local msg = entry.msg
@@ -2207,6 +2362,7 @@ end
 
 if AUTOSTART then ensureStartup("minerhub") end
 loadData()
+cardsFromHomes()
 math.randomseed(os.epoch("utc"))
 rednet.broadcast({ type = "areaRequest" }, AREA_PROTOCOL) -- learn areas from running turtles (they answer with their PROTO)
 redraw()
@@ -2236,6 +2392,7 @@ local function mainLoop()
       checkOffline()
       helloHubs(os.epoch("utc"))
       offerUpdate(os.epoch("utc"))
+      offerJunk(os.epoch("utc"))
       if dirty then saveData() end
       redraw()
       timer = os.startTimer(1)
@@ -2317,6 +2474,7 @@ local function updateLoop()
     updateInfo.busy = true
     os.queueEvent("minerhub_redraw")
     local ok, err = pcall(checkForUpdate)
+    pcall(checkJunkList)
     updateInfo.busy = false
     updateInfo.checked, updateInfo.error = os.epoch("utc"), (not ok) and tostring(err) or nil
     os.queueEvent("minerhub_redraw")
