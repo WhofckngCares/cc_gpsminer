@@ -46,6 +46,9 @@ local MIN_DELIVERY    = 32    -- items: smaller deliveries are not worth a trip
 local CHECK_EVERY     = 60    -- seconds between looks at the fuel chests (at the depot)
 local OWN_RESERVE     = 400   -- fuel the courier keeps on top of a trip
 local CLIMB_OVER      = 24    -- how far above the cruise height it climbs around obstacles
+local ESCAPE_CLIMB    = 40    -- stuck (no way forward, no way up): climbs this much higher
+local ESCAPE_STEPS    = 32    -- ... and moves back at most this far to find room above
+local MAX_HEIGHT      = 310   -- never higher than this (the world ends at 319)
 local BLOCKED_RETRY   = 3600  -- seconds before a chest with a blocked column is tried again
 local STATUS_INTERVAL = 5
 local CHUNK           = 16
@@ -89,6 +92,32 @@ local lastReply, lastReplyId
 local keeper = { id = nil, seq = 0, ack = 0, need = {}, sent = 0 }
 local updateState = { failed = {} }
 
+-- The work screen (like the mining turtles): after the setup, print()
+-- writes into a log shown on the screen.
+local workScreen = false
+local logLines = {}
+local realPrint = print
+local W, H = term.getSize()
+local function print(...)
+  local parts = {}
+  for i = 1, select("#", ...) do parts[#parts + 1] = tostring((select(i, ...))) end
+  local text = table.concat(parts, " ")
+  if not workScreen then return realPrint(text) end
+  if simLog then simLog(text) end -- only in the simulator
+  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+    -- long lines are wrapped
+    while #line > W do
+      local cut = line:sub(1, W):match("^.*()%s") or (W + 1)
+      if cut <= 1 then cut = W + 1 end
+      logLines[#logLines + 1] = line:sub(1, cut - 1)
+      line = line:sub(cut):gsub("^%s+", "")
+    end
+    logLines[#logLines + 1] = line
+  end
+  while #logLines > 20 do table.remove(logLines, 1) end
+  os.queueEvent("fuelcourier_redraw")
+end
+
 ------------------------------------------------------------------ basics
 local function now() return os.epoch("utc") end
 
@@ -108,8 +137,9 @@ function F.load()
 end
 
 function F.setStatus(text, alert)
+  local changed = status.text ~= text
   status.text, status.alert = text, alert or false
-  print(text)
+  if changed then print(text) end -- the log gets each new status once
 end
 
 function F.chunkKey(x, z) return math.floor(x / CHUNK) .. "," .. math.floor(z / CHUNK) end
@@ -240,11 +270,50 @@ function F.startFuel()
   print(("Burnt fuel from the inventory: fuel level %d."):format(turtle.getFuelLevel()))
 end
 
--- Flies at cruise height (or higher, around obstacles) to column x, z.
-function F.flyTo(x, z)
-  while pos.y < S.cruise do
-    if not F.up() then return false, ("blocked above %d %d %d"):format(pos.x, pos.y, pos.z) end
+-- One block back (keeps the facing); else to the left or right.
+function F.stepAside()
+  if tryMove(turtle.back) then
+    pos.x, pos.z = pos.x - DX[facing], pos.z - DZ[facing]
+    return true
   end
+  local d = facing
+  for _, turn in ipairs({ 1, 3 }) do
+    F.turnTo((d + turn) % 4)
+    if F.forward() then F.turnTo(d) return true end
+  end
+  F.turnTo(d)
+  return false
+end
+
+-- Stuck: climbs to `height`; where something is above, it moves back
+-- (at most ESCAPE_STEPS blocks) until there is room to go up. Never digs.
+function F.climbOut(height)
+  height = math.min(height, MAX_HEIGHT)
+  F.setStatus(("Stuck at %d %d %d - climbing to y %d"):format(pos.x, pos.y, pos.z, height), true)
+  local steps = 0
+  while pos.y < height do
+    if not F.up() then
+      if steps >= ESCAPE_STEPS or not F.stepAside() then return false end
+      steps = steps + 1
+    end
+  end
+  print(("Free again at %d %d %d (moved back %d)."):format(pos.x, pos.y, pos.z, steps))
+  status.alert = false
+  return true
+end
+
+-- Flies at cruise height (or higher, around obstacles) to column x, z.
+-- Stuck (no way forward and none up): climbs ESCAPE_CLIMB higher, moving
+-- back where something is above, and flies on at that height.
+function F.flyTo(x, z)
+  local level = S.cruise -- the height of this flight
+  while pos.y < level do
+    if not F.up() then
+      if not F.climbOut(level + ESCAPE_CLIMB) then return false, ("blocked above %d %d %d"):format(pos.x, pos.y, pos.z) end
+      level = pos.y
+    end
+  end
+  local escapes = 0
   for _, axis in ipairs({ "x", "z" }) do
     local target = axis == "x" and x or z
     while pos[axis] ~= target do
@@ -254,11 +323,18 @@ function F.flyTo(x, z)
       F.requestChunks(d, 3 * CHUNK)
       if not F.forward() then
         -- something in the way: go higher (never dig)
-        if pos.y >= S.cruise + CLIMB_OVER or not F.up() then
-          return false, ("no way past %d %d %d"):format(pos.x + DX[d], pos.y, pos.z + DZ[d])
+        if turtle.detect() and (pos.y >= level + CLIMB_OVER or not F.up()) then
+          escapes = escapes + 1
+          if escapes > 3 or pos.y >= MAX_HEIGHT or not F.climbOut(pos.y + ESCAPE_CLIMB) then
+            return false, ("no way past %d %d %d"):format(pos.x + DX[d], pos.y, pos.z + DZ[d])
+          end
+          level = pos.y
+          F.turnTo(d)
+        elseif not turtle.detect() and not F.forward() then
+          return false, ("cannot move on at %d %d %d (chunk not loaded?)"):format(pos.x, pos.y, pos.z)
         end
-      elseif pos.y > S.cruise and not turtle.detectDown() then
-        F.down() -- back down to the cruise height when there is room
+      elseif pos.y > level and not turtle.detectDown() then
+        F.down() -- back down to the height of this flight when there is room
       end
     end
   end
@@ -744,6 +820,138 @@ function F.wait(seconds)
   end
 end
 
+------------------------------------------------------------------ screen
+local function cl(colour, grey) if term.isColour() then return colour end return grey or colours.white end
+local function fit(text, width)
+  text = tostring(text)
+  if #text > width then return text:sub(1, width) end
+  return text .. (" "):rep(width - #text)
+end
+local function put(x, y, text, fg, bg)
+  term.setCursorPos(x, y)
+  term.setTextColour(fg or colours.white)
+  term.setBackgroundColour(bg or colours.black)
+  term.write(text)
+end
+local function short(n)
+  n = tonumber(n) or 0
+  if n >= 100000 then return ("%dk"):format(math.floor(n / 1000)) end
+  if n >= 10000 then return ("%.1fk"):format(n / 1000) end
+  return tostring(math.floor(n))
+end
+
+-- Row 2: a status text that does not fit scrolls (2 s still, then 4
+-- characters per second).
+function F.statusLine()
+  local fg = cl(colours.lime, colours.white)
+  if status.alert then fg = cl(colours.red, colours.white) elseif hold then fg = cl(colours.yellow, colours.white) end
+  local s = status.text
+  if #s > W then
+    local loop = s .. "   "
+    local phase = math.floor(os.clock() / 0.25) % (#loop + 8)
+    local offset = math.max(0, phase - 8)
+    s = (loop .. loop):sub(offset + 1, offset + W)
+  end
+  put(1, 2, fit(s, W), fg)
+end
+
+local buttons = {}
+function F.drawScreen()
+  term.setCursorBlink(false)
+  term.setBackgroundColour(colours.black)
+  term.clear()
+  put(1, 1, fit(" fuelcourier - " .. (os.getComputerLabel() or ("turtle " .. ID)), W), colours.white, cl(colours.cyan, colours.grey))
+  F.statusLine()
+  local grey = cl(colours.lightGrey, colours.lightGrey)
+  if S then
+    put(1, 3, fit(("Depot %d %d %d  cruise y %d"):format(S.depot.x, S.depot.y, S.depot.z, S.cruise), W))
+    local count, name = F.cargo()
+    local cargo = count > 0 and ("%d %s"):format(count, (name or "fuel"):gsub("^minecraft:", ""):gsub("_", " ")) or "empty"
+    put(1, 4, fit(("Fuel %s  Cargo %s"):format(short(turtle.getFuelLevel()), cargo), W))
+    put(1, 5, fit(("Trips %d  Delivered %s fuel"):format(S.trips or 0, short(S.delivered or 0)), W))
+    local nextStop
+    for _, st in ipairs(plan) do if not st.done then nextStop = nextStop or st end end
+    local left = 0
+    for _, st in ipairs(plan) do if not st.done then left = left + 1 end end
+    if nextStop then
+      put(1, 6, fit(("Next: %d %d %d (%d items)%s"):format(nextStop.x, nextStop.y, nextStop.z, nextStop.items,
+        left > 1 and (" +" .. (left - 1)) or ""), W), cl(colours.lime, colours.white))
+    else
+      local chests = 0
+      for _ in pairs(F.fuelChests()) do chests = chests + 1 end
+      put(1, 6, fit(("No delivery planned (%d chests known)"):format(chests), W), grey)
+    end
+  end
+  if pos then
+    put(1, 7, fit(("At %d %d %d%s"):format(pos.x, pos.y, pos.z, facing and (" facing " .. DIR_NAMES[facing]) or ""), W), grey)
+  end
+  -- the log
+  local first, last = 9, H - 1
+  local rows = last - first + 1
+  for i = 1, rows do
+    local line = logLines[#logLines - rows + i]
+    if line then put(1, first + i - 1, fit(line, W), grey) end
+  end
+  -- buttons (keys work too)
+  buttons = {}
+  local x = 1
+  local function button(label, ch, bg)
+    put(x, H, label, colours.white, bg)
+    buttons[#buttons + 1] = { x1 = x, x2 = x + #label - 1, ch = ch }
+    x = x + #label + 1
+  end
+  if hold then
+    button("[C]Go on", "c", cl(colours.green, colours.grey))
+  else
+    button("[P]ause", "p", cl(colours.orange, colours.grey))
+  end
+  if hold ~= "home" then button("[H]ome", "h", cl(colours.purple, colours.grey)) end
+  button("[D]eliver", "d", cl(colours.green, colours.grey))
+end
+
+function F.handleKey(ch)
+  ch = ch:lower()
+  if ch == "p" then
+    hold = (hold == "pause") and nil or "pause"
+    print(hold and "Pausing ..." or "Continuing ...")
+  elseif ch == "c" then
+    hold = nil
+    print("Continuing ...")
+  elseif ch == "h" then
+    hold = "home"
+    print("Going back to the depot and waiting there ...")
+  elseif ch == "d" then
+    hold, forceTrip = nil, true
+    print("Delivering to every chest that is not full ...")
+  else
+    return
+  end
+  os.queueEvent("fuelcourier_wake")
+  F.sendStatus()
+end
+
+function F.screenLoop()
+  while true do
+    if workScreen then pcall(F.drawScreen) end
+    local timer = os.startTimer(2)
+    local fast = #status.text > W and os.startTimer(0.25)
+    repeat
+      local event, p1, p2, p3 = os.pullEvent()
+      if event == "timer" and p1 == fast then
+        if workScreen then pcall(F.statusLine) end
+        fast = #status.text > W and os.startTimer(0.25)
+      end
+      if workScreen and event == "char" then F.handleKey(p1) end
+      if workScreen and event == "mouse_click" and p3 == H then
+        for _, b in ipairs(buttons) do
+          if p2 >= b.x1 and p2 <= b.x2 then F.handleKey(b.ch) end
+        end
+      end
+      local redraw = event == "fuelcourier_redraw" or event == "char" or event == "mouse_click"
+    until (event == "timer" and p1 == timer) or redraw
+  end
+end
+
 ------------------------------------------------------------------ setup and main loop
 function F.installStartup()
   if fs.exists("/startup.lua") then
@@ -832,6 +1040,8 @@ end
 function F.main()
   F.startFuel()
   if S then F.resume() else F.setup() end
+  workScreen = true
+  os.queueEvent("fuelcourier_redraw")
   local lastCheck = -1e9
   while true do
     if hold == "pause" then
@@ -880,7 +1090,16 @@ S = F.load()
 local ok, err
 parallel.waitForAny(function()
   ok, err = pcall(F.main)
-end, F.listener, F.reporter)
+end, F.listener, F.reporter, F.screenLoop)
+if workScreen then
+  -- back to a normal terminal for the message below
+  workScreen = false
+  term.setBackgroundColour(colours.black)
+  term.setTextColour(colours.white)
+  term.clear()
+  term.setCursorPos(1, 1)
+  for i = math.max(1, #logLines - H + 3), #logLines do realPrint(logLines[i]) end
+end
 if not ok then
   if tostring(err) ~= "Terminated" then
     -- shortly after an update: start once more, after a second crash go back

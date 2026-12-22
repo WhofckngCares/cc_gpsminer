@@ -1,11 +1,10 @@
 return {
-  version = 10,
+  version = 11,
   files = { "gpsminer.lua", "minerhub.lua", "chunkkeeper.lua", "fuelcourier.lua", "minerupdate.lua" },
   -- shown on minerhub ([vN] -> update page): what is new in this version
   notes = {
-    "Fix: the hub crashed when saving (\"Cannot serialize table with repeated entries\") after it made cards from the turtles' homes.",
-    "The hub saves its data safely: a crash or a full disk while saving no longer empties its data file.",
-    "Cards made from a turtle's home show \"not heard from\" and its home with [Find].",
-    "Updates no longer fill the hub's disk (\"Out of space\"), and the hub shows these notes (what's new).",
+    "Fuel courier: a screen like the mining turtles (status, cargo, next stop, log) with [P]ause, [H]ome and [D]eliver.",
+    "Fuel courier: [Find] on its card on the hub.",
+    "Fuel courier: when something blocks its way higher than it climbs, it climbs 40 blocks higher, moving back first if something is above it.",
   },
 }

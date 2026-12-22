@@ -69,6 +69,13 @@ courier all need a GPS signal where they work.
   the cruise height: the courier comes down there and drops the fuel in from
   above. It never digs.
 - Run `fuelcourier` and enter a cruise height above everything on its way.
+- Its screen shows what it does (status, cargo, next stop, a log) with
+  **[P]ause / [C]Go on**, **[H]ome** (wait at the depot) and **[D]eliver**
+  (keys or clicks). On the hub, its card has **[Find]**.
+- If something blocks its way higher than it climbs by itself (24 blocks),
+  it climbs `ESCAPE_CLIMB` (40) blocks higher; where something is above it,
+  it first moves back (up to 32 blocks) until it can go up. It flies on at
+  that height and comes down at the chest. It still never digs.
 
 ### Starting after a restart
 `minerhub`, `chunkkeeper` and `fuelcourier` add themselves to the startup

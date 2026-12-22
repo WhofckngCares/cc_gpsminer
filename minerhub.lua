@@ -693,7 +693,14 @@ local function drawCourierCard(x, y, w, id, now, small)
   local nextText = #stops > 0 and ("Next: %d %d %d%s"):format(stops[1].x, stops[1].y, stops[1].z,
     #stops > 1 and (" +" .. (#stops - 1)) or "") or "No delivery planned"
   local function buttonsAt(row)
-    if offline then return end
+    if offline then
+      -- where it was last heard of, with [Find]
+      if msg.x then
+        line(row, (small and "Last %d %d %d" or "Last seen at %d %d %d"):format(msg.x, msg.y, msg.z), c(colours.lightBlue, colours.white))
+        button(x + w - 6, y + row, "[Find]", "find" .. id, c(colours.cyan, colours.grey), function() openFind(id) end)
+      end
+      return
+    end
     if entry.request and entry.request ~= msg.hold or entry.action then
       line(row, "Sending command ...", c(colours.yellow, colours.lightGrey))
       return
@@ -707,7 +714,10 @@ local function drawCourierCard(x, y, w, id, now, small)
     if msg.hold ~= "home" and not small then
       bx = button(bx, y + row, "[Home]", "home" .. id, c(colours.purple, colours.grey), function() sendHold(id, "home") end)
     end
-    button(bx, y + row, "[Deliver]", "deliver" .. id, c(colours.green, colours.grey), function() sendAction(id, "deliver") end)
+    bx = button(bx, y + row, "[Deliver]", "deliver" .. id, c(colours.green, colours.grey), function() sendAction(id, "deliver") end)
+    if msg.x and bx + 6 <= x + w then
+      button(bx, y + row, "[Find]", "find" .. id, c(colours.cyan, colours.grey), function() openFind(id) end)
+    end
   end
   if small then
     line(2, ("Cargo %d  Trips %d"):format(msg.cargo or 0, msg.trips or 0))
@@ -718,6 +728,9 @@ local function drawCourierCard(x, y, w, id, now, small)
   line(2, (msg.cargo or 0) > 0 and ("Cargo %d %s"):format(msg.cargo, cargoName) or "Cargo empty")
   line(3, spread("Fuel " .. short(msg.fuel), ("Trips %d"):format(msg.trips or 0), w))
   line(4, ("Delivered %s fuel"):format(short(msg.delivered or 0)))
+  if msg.x and not offline then
+    button(x + w - 6, y + 4, "[Find]", "find" .. id, c(colours.cyan, colours.grey), function() openFind(id) end)
+  end
   line(5, nextText, #stops > 0 and c(colours.lime, colours.white) or c(colours.lightGrey, colours.lightGrey))
   text(x, y + 6, marquee(msg.reply and ("> " .. msg.reply) or "", w), c(colours.lightGrey, colours.lightGrey))
   line(7, "")
