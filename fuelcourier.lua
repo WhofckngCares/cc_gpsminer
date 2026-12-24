@@ -168,6 +168,9 @@ end
 function F.requestChunks(d, ahead)
   local set = {}
   set[F.chunkKey(S.depot.x, S.depot.z)] = true
+  -- the central chest behind the courier (it can be in the next chunk)
+  local back = (S.depot.facing + 2) % 4
+  set[F.chunkKey(S.depot.x + DX[back], S.depot.z + DZ[back])] = true
   set[F.chunkKey(pos.x, pos.z)] = true
   if d then
     for i = 1, ahead or 0 do set[F.chunkKey(pos.x + DX[d] * i, pos.z + DZ[d] * i)] = true end
@@ -1044,6 +1047,9 @@ function F.main()
   os.queueEvent("fuelcourier_redraw")
   local lastCheck = -1e9
   while true do
+    -- the depot chunk stays loaded while the courier waits there (the chunk
+    -- keeper; without it the courier stops when no player is near)
+    if F.atDepot() then F.requestChunks() end
     if hold == "pause" then
       F.setStatus("Paused")
       while hold == "pause" do F.wait(5) end

@@ -3246,8 +3246,10 @@ function F.listener()
 end
 
 -- Asks all turtles and minerhub for their areas. Returns a list.
-function F.discoverAreas(seconds)
-  local found, list = {}, {}
+-- Unfinished areas only, and none that was forgotten on minerhub ([Forget
+-- area]; other turtles may still know such an area).
+function F.discoverAreas(seconds, all)
+  local found, list, forgotten = {}, {}, {}
   if not modem then return list end
   rednet.broadcast({ type = "areaRequest" }, AREA_PROTOCOL)
   local timer = os.startTimer(seconds)
@@ -3263,9 +3265,18 @@ function F.discoverAreas(seconds)
         found[a.id] = a
         list[#list + 1] = a
       end
+    elseif event == "rednet_message" and p3 == AREA_PROTOCOL and type(p2) == "table"
+        and p2.type == "forgotten" and type(p2.ids) == "table" then
+      for aid in pairs(p2.ids) do forgotten[aid] = true end
     end
   end
-  return list
+  if all then return list end -- a restarted turtle catching up on its own area
+  local open = {}
+  for _, a in ipairs(list) do
+    local total, done = F.countChunks(a)
+    if not forgotten[a.id] and done < total then open[#open + 1] = a end
+  end
+  return open
 end
 
 ------------------------------------------------------------------ setup
@@ -3575,7 +3586,7 @@ function F.resumeJob()
   F.requestChunks()
   -- catch up with the other turtles
   broadcastArea()
-  for _, a in ipairs(F.discoverAreas(2)) do
+  for _, a in ipairs(F.discoverAreas(2, true)) do
     if a.id == S.area.id then F.mergeArea(S.area, a) end
   end
   F.checkClaim()

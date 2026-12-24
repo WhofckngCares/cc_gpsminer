@@ -72,6 +72,8 @@ courier all need a GPS signal where they work.
 - Its screen shows what it does (status, cargo, next stop, a log) with
   **[P]ause / [C]Go on**, **[H]ome** (wait at the depot) and **[D]eliver**
   (keys or clicks). On the hub, its card has **[Find]**.
+- It keeps its depot chunk (and the chunk of the central chest) loaded
+  through the chunk keeper, also while it waits there.
 - If something blocks its way higher than it climbs by itself (24 blocks),
   it climbs `ESCAPE_CLIMB` (40) blocks higher; where something is above it,
   it first moves back (up to 32 blocks) until it can go up. It flies on at
@@ -174,6 +176,14 @@ keep it across updates. Each turtle can still add its own items (its junk
 list on minerhub or `[J]unk` on the turtle); those come on top. An empty
 file means no shared junk; without the file every turtle uses its own list
 as before. This costs one more GitHub request per check.
+
+## Old areas
+
+On the hub: [Areas] → the area → **[Forget area]** (press twice). The hub
+forgets it for good: other hubs forget it too, it is not taken back when a
+turtle or hub sends it again, and turtles that join no longer see it.
+Turtles only offer unfinished areas to join. If a turtle still mines in a
+forgotten area, the area comes back.
 
 ## Finding turtles
 

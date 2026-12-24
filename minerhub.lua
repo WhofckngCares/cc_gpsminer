@@ -128,6 +128,8 @@ local otherHubs = {} -- id -> { version, label, seen }: other minerhubs (they up
 -- Cards of finished turtles removed with [x]: id -> time. A finished turtle
 -- that still announces itself (or another hub) does not bring the card back.
 local removed = {}
+local forgotten = {} -- area id -> when it was forgotten ([Forget area]); not taken back from gossip
+local addForgotten   -- set below
 -- Find page: where this computer is (GPS), and which way the player walks
 -- (a pocket computer cannot know where the player looks, only where he goes)
 local finder = {} -- pos {x,y,z}, at, err, anchor {x,z}, heading (deg, 0 = north), headingAt
@@ -157,6 +159,11 @@ local function loadData()
   f.close()
   if type(data) == "table" and type(data.areas) == "table" then areas = data.areas end
   if type(data) == "table" and type(data.seenNotes) == "number" then seenNotes = data.seenNotes end
+  if type(data) == "table" and type(data.forgotten) == "table" then
+    for aid, at in pairs(data.forgotten) do
+      if type(aid) == "string" and type(at) == "number" then forgotten[aid] = at end
+    end
+  end
   if type(data) == "table" and type(data.removed) == "table" then
     local cutoff = os.epoch("utc") - 30 * 86400000
     for id, t in pairs(data.removed) do
@@ -221,7 +228,7 @@ local function saveData()
   for id, entry in pairs(turtles) do
     parked[id] = { msg = entry.msg, seen = entry.seen }
   end
-  local ok, text = pcall(textutils.serialize, plainCopy({ areas = areas, parked = parked, removed = removed, seenNotes = seenNotes }))
+  local ok, text = pcall(textutils.serialize, plainCopy({ areas = areas, parked = parked, removed = removed, seenNotes = seenNotes, forgotten = forgotten }))
   if not ok then return end -- keep the old file rather than losing it
   -- write a new file, then swap: a full disk or a crash never empties it
   local f = fs.open(DATA_FILE .. ".new", "w")
@@ -1409,8 +1416,12 @@ local function drawArea(w, h, now)
   }) + gap
   if y <= h then
     button(compact and 1 or 2, y, "[Forget area]", "forget", c(colours.grey, colours.grey), twice("forget", function()
+      -- gone for good: other hubs and joining turtles are told, and the area
+      -- is not taken back when a turtle or hub sends it again
       areas[view.id] = nil
+      forgotten[view.id] = os.epoch("utc")
       dirty = true
+      rednet.broadcast({ type = "forgotten", ids = forgotten }, AREA_PROTOCOL)
       view = { name = "areas" }
     end))
   end
@@ -1914,7 +1925,8 @@ local function helloHubs(now)
   updateInfo.lastHello = now
   local shared = U and U.sharedJunk()
   rednet.broadcast({ type = "hub", version = VERSION, label = os.getComputerLabel() or ("Hub #" .. os.getComputerID()),
-    blocked = U and U.blockedList() or nil, junkRev = shared and shared.rev, junkAt = shared and shared.at }, UPDATE_PROTOCOL)
+    blocked = U and U.blockedList() or nil, junkRev = shared and shared.rev, junkAt = shared and shared.at,
+    forgotten = next(forgotten) and forgotten or nil }, UPDATE_PROTOCOL)
   updateInfo.helloCount = (updateInfo.helloCount or 0) + 1
   local cards = cardsMessage()
   if updateInfo.helloCount % 2 == 1 and (next(cards.parked) or next(cards.removed)) then
@@ -1923,6 +1935,7 @@ local function helloHubs(now)
 end
 
 local function onUpdateMessage(sender, msg)
+  if msg.type == "hub" and type(msg.forgotten) == "table" then addForgotten(msg.forgotten) end
   if msg.type == "hub" and type(msg.version) == "number" then
     local known = otherHubs[sender]
     local now = os.epoch("utc")
@@ -2325,6 +2338,12 @@ local function onStatus(id, msg)
   local old = entry.msg
   entry.msg, entry.seen = msg, os.epoch("utc")
   turtles[id] = entry
+  -- a turtle still mines in a forgotten area: it is not gone after all
+  if msg.areaId and forgotten[msg.areaId] and not finishedMsg and msg.phase ~= "idle" and msg.role ~= "courier" then
+    forgotten[msg.areaId] = nil
+    dirty = true
+    rednet.send(id, { type = "areaRequest" }, AREA_PROTOCOL) -- send me the area again
+  end
   if msg.alert and not entry.alarmed then ring("alarm") end
   entry.alarmed = msg.alert or false
   if (msg.phase == "done" or msg.phase == "left") and old and old.phase ~= msg.phase then ring("chime") end
@@ -2355,12 +2374,34 @@ local function onStatus(id, msg)
   end
 end
 
+-- Areas forgotten on another hub (or here): removed, and remembered.
+addForgotten = function(list)
+  local changed = false
+  for aid, at in pairs(type(list) == "table" and list or {}) do
+    if type(aid) == "string" and type(at) == "number" and not forgotten[aid] then
+      forgotten[aid], changed = at, true
+      if areas[aid] then areas[aid] = nil end
+    end
+  end
+  if changed then
+    dirty = true
+    if view.id and not areas[view.id] and (view.name == "area" or view.name == "edit") then view = { name = "areas" } end
+    os.queueEvent("minerhub_redraw")
+  end
+end
+
 local function onArea(sender, msg)
   if msg.type == "areaRequest" then
     for _, a in pairs(areas) do
       local total, done = countChunks(a)
       if done < total then rednet.send(sender, { type = "area", area = a, proto = PROTO }, AREA_PROTOCOL) end
     end
+    -- joining turtles leave out the areas forgotten here
+    if next(forgotten) then rednet.send(sender, { type = "forgotten", ids = forgotten }, AREA_PROTOCOL) end
+  elseif msg.type == "forgotten" then
+    addForgotten(msg.ids)
+  elseif msg.type == "area" and msg.proto == PROTO and type(msg.area) == "table" and forgotten[msg.area.id] then
+    return -- forgotten with [Forget area]
   elseif msg.type == "area" and msg.proto == PROTO and type(msg.area) == "table" and msg.area.id and type(msg.area.chunks) == "table" then
     local a = areas[msg.area.id]
     if a then
