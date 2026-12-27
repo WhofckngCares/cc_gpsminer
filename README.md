@@ -129,9 +129,20 @@ Commands on any computer: `minerupdate` (show versions), `minerupdate update`,
 `minerupdate unblock N`.
 
 A computer has 1 MB of disk space (CC:Tweaked default). During an update
-the hub uses about 740 KB, a turtle about 500 KB. If there is not enough
-room, the update stops with "not enough disk space" and nothing changes;
-delete files you do not need (old programs) and try again.
+the hub uses about 770 KB, a turtle about 480 KB: the update moves the old
+programs into the backup instead of copying them, so only the new files
+need room. If there is not enough room, the update stops with "not enough
+disk space" and nothing changes; delete files you do not need (old
+programs) and try again.
+
+Updating from a version before this change on a nearly full hub
+("252 KB free, 290 KB needed"): put the new updater in place by hand once,
+then install as usual (the hub has already downloaded the new version):
+```
+delete /minerupdate.lua
+copy /.minerupdate/cache/minerupdate.lua /minerupdate.lua
+reboot
+```
 
 ## What the hub shows
 

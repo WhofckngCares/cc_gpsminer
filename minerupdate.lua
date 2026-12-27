@@ -443,7 +443,8 @@ function M.targets(m, paths, extra)
   return list
 end
 
--- Writes all new files at once (old ones go to the backup).
+-- Writes all new files at once (old ones go to the backup). The old files
+-- are moved into the backup, not copied: only the new files need room.
 function M.install(version, contents, targets)
   for _, t in ipairs(targets) do
     if not contents[t.name] then return false, "missing " .. t.name end
@@ -451,11 +452,8 @@ function M.install(version, contents, targets)
   M.cleanup()
   local backup = DIR .. "/backup"
   if fs.exists(backup) then fs.delete(backup) end
-  -- room for the new files and the backup of the old ones
   local need = 0
-  for _, t in ipairs(targets) do
-    need = need + #contents[t.name] + (fs.exists(t.path) and fs.getSize(t.path) or 0)
-  end
+  for _, t in ipairs(targets) do need = need + #contents[t.name] end
   local fits, free = M.fits(need)
   if not fits then
     return false, ("not enough disk space: %s free, %s needed (delete files you do not need)"):format(kb(free), kb(need))
@@ -464,19 +462,29 @@ function M.install(version, contents, targets)
     for _, t in ipairs(targets) do if fs.exists(t.path .. ".new") then fs.delete(t.path .. ".new") end end
     return false, err
   end
-  local index = {}
+  -- 1. all new files next to the old ones (a full disk stops here, nothing changed)
   for _, t in ipairs(targets) do
-    local old = M.read(t.path)
-    if old then
-      local ok, err = M.write(backup .. "/" .. t.name, old)
-      if not ok then return giveUp(err) end
-      index[#index + 1] = { name = t.name, path = t.path }
-    end
     local ok, err = M.write(t.path .. ".new", contents[t.name])
     if not ok then return giveUp("cannot write " .. t.path .. ": " .. tostring(err)) end
   end
+  -- 2. the old files into the backup (moving needs no room)
+  local index = {}
+  for _, t in ipairs(targets) do
+    if fs.exists(t.path) then
+      fs.makeDir(backup)
+      fs.move(t.path, backup .. "/" .. t.name)
+      index[#index + 1] = { name = t.name, path = t.path }
+    end
+  end
   local okIndex, errIndex = M.write(backup .. "/index", textutils.serialize({ version = M.installedVersion(), files = index }))
-  if not okIndex then return giveUp(errIndex) end
+  if not okIndex then
+    -- put the old files back
+    for _, e in ipairs(index) do
+      if not fs.exists(e.path) then fs.move(backup .. "/" .. e.name, e.path) end
+    end
+    return giveUp(errIndex)
+  end
+  -- 3. the new files in place
   for _, t in ipairs(targets) do
     if fs.exists(t.path) then fs.delete(t.path) end
     fs.move(t.path .. ".new", t.path)
@@ -525,10 +533,10 @@ function M.rollback()
   local index = textutils.unserialize(M.read(DIR .. "/backup/index") or "")
   if type(index) ~= "table" or type(index.files) ~= "table" then return false, "no backup found" end
   for _, f in ipairs(index.files) do
-    local s = M.read(DIR .. "/backup/" .. f.name)
-    if s then
+    local saved = DIR .. "/backup/" .. f.name
+    if fs.exists(saved) then
       if fs.exists(f.path) then fs.delete(f.path) end
-      M.write(f.path, s)
+      fs.move(saved, f.path) -- moving needs no room
     end
   end
   M.write(VERSION_FILE, tostring(index.version or 0))

@@ -229,7 +229,8 @@ local function saveData()
   for id, entry in pairs(turtles) do
     parked[id] = { msg = entry.msg, seen = entry.seen }
   end
-  local ok, text = pcall(textutils.serialize, plainCopy({ areas = areas, parked = parked, removed = removed, seenNotes = seenNotes, forgotten = forgotten }))
+  -- compact: no indenting, about half the size on the 1 MB disk
+  local ok, text = pcall(textutils.serialize, plainCopy({ areas = areas, parked = parked, removed = removed, seenNotes = seenNotes, forgotten = forgotten }), { compact = true })
   if not ok then return end -- keep the old file rather than losing it
   -- write a new file, then swap: a full disk or a crash never empties it
   local f = fs.open(DATA_FILE .. ".new", "w")
