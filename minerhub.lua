@@ -116,6 +116,7 @@ end
 local turtles = {} -- id -> { msg, seen, request, action, alarmed, wasOffline }
 local updateInfo = { lastOffer = 0, lastHello = 0, failed = {} } -- newest, checked, error, busy
 local seenNotes = 0 -- the version whose "what's new" the player has seen (saved)
+local webInfo = {}  -- the web page (minerhub_web.txt): url, ok (epoch of the last good send), error
 
 -- The notes of the installed version, if it has some the player has not seen.
 local function unseenNotes()
@@ -2039,6 +2040,18 @@ local function drawUpdate(w, h, now)
     jtext = "Junk list: " .. tostring(junkInfo.state)
   end
   if jtext then y = wrapText(2, y, jtext, w, c(colours.lightGrey, colours.lightGrey), h) end
+  -- the web page
+  if webInfo.url then
+    local wtext
+    if webInfo.error then
+      wtext = "Web page: sending failed: " .. webInfo.error
+    elseif webInfo.ok then
+      wtext = ("Web page: sent %s ago"):format(duration(os.epoch("utc") - webInfo.ok))
+    else
+      wtext = "Web page: sending soon"
+    end
+    y = wrapText(2, y, wtext, w, webInfo.error and c(colours.orange, colours.white) or c(colours.lightGrey, colours.lightGrey), h)
+  end
   -- what's new: in the version that can be installed, else in this one
   local current = U.cachedManifest()
   local notesOf = (m and m.notes and m) or (current and current.version == VERSION and current.notes and current) or nil
@@ -2620,7 +2633,127 @@ local function updateLoop()
   end
 end
 
-local ok, err = pcall(parallel.waitForAny, mainLoop, updateLoop, gpsLoop)
+------------------------------------------------------------------ web page
+-- /minerhub_web.txt (kept across updates): the address of the receiver
+-- (the web app, see web/) on the first line, the key on the second. Every
+-- WEB_EVERY seconds the hub sends a snapshot of everything as JSON.
+local WEB_FILE, WEB_EVERY = "/minerhub_web.txt", 120
+
+local function webConfig()
+  if not fs.exists(WEB_FILE) then return nil end
+  local f = fs.open(WEB_FILE, "r")
+  local lines = {}
+  for line in (f.readAll() .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+    line = line:gsub("^%s+", ""):gsub("%s+$", "")
+    if line ~= "" and not line:find("^#") then lines[#lines + 1] = line end
+  end
+  f.close()
+  if not lines[1] or not lines[1]:find("^https?://") then return nil end
+  return lines[1], lines[2] or ""
+end
+
+-- Numbers JSON can carry (no NaN / infinity), rounded.
+local function num(n, digits)
+  if type(n) ~= "number" or n ~= n or n == math.huge or n == -math.huge then return nil end
+  local m = 10 ^ (digits or 0)
+  return math.floor(n * m + 0.5) / m
+end
+
+local function webSnapshot()
+  local now = os.epoch("utc")
+  local out = { v = 1, at = now, hub = { id = os.getComputerID(), label = os.getComputerLabel() or ("Hub #" .. os.getComputerID()), version = VERSION },
+    areas = {}, turtles = {} }
+  for _, aid in ipairs(sortedAreas()) do
+    local a = areas[aid]
+    local total, done = countChunks(a)
+    local sum = areaSummary(aid, now)
+    local est = sum.est
+    local chunks = {}
+    for key, rec in pairs(a.chunks) do
+      local cx, cz = key:match("^(-?%d+),(-?%d+)$")
+      if cx then
+        local ch = { cx = tonumber(cx), cz = tonumber(cz), s = rec.s }
+        if type(rec.st) == "table" and rec.st.top then ch.layers = rec.st.top - a.floor + 1 end
+        if est and est.chunks[key] then ch.est = est.chunks[key].top - a.floor + 1 end
+        if rec.s == "claimed" and turtles[rec.o] then ch.by = turtles[rec.o].msg.label end
+        chunks[#chunks + 1] = ch
+      end
+    end
+    out.areas[#out.areas + 1] = { id = aid, name = a.name, x1 = a.x1, x2 = a.x2, z1 = a.z1, z2 = a.z2, floor = a.floor,
+      total = total, done = done, workers = sum.workers, eta = num(sum.eta), rel = num(sum.rel, 2),
+      fuelNeed = num(sum.fuel), fuelHave = num(sum.carried + sum.chests), chestFuel = num(sum.chests),
+      chestHours = num(sum.chestHours, 1), fuelName = sum.fuelName, chunks = chunks }
+  end
+  for _, id in ipairs(sortedTurtles()) do
+    local e = turtles[id]
+    local msg = e.msg
+    local offline = isOffline(e, now)
+    local wx, wy, wz, atHome = whereIs(e, now, offline)
+    out.turtles[#out.turtles + 1] = { id = id, label = tostring(msg.label), role = msg.role == "courier" and "courier" or "miner",
+      status = tostring(msg.status or ""), phase = msg.phase, alert = msg.alert and true or false, stuck = e.stuck and true or false,
+      offline = offline, finished = isParked(e), placeholder = msg.placeholder and true or false,
+      ago = num((now - (e.seen or 0)) / 1000), fuel = num(fuelTotal(msg)), fuelLeft = num(fuelLeft(msg)), fuelRate = num(msg.fuelRate),
+      mined = num(msg.mined), area = msg.areaName, x = wx, y = wy, z = wz, atHome = atHome or false,
+      storage = storagePercent(msg), version = msg.version, delivered = num(msg.delivered), trips = num(msg.trips) }
+  end
+  if keeperInfo then
+    out.keeper = { online = keeperOnline(now), loaded = keeperInfo.loaded, max = keeperInfo.max, version = keeperInfo.version }
+  end
+  return out
+end
+
+-- Sending must never disturb the hub: every step is protected, the request
+-- has a time limit, and when the web app is down the hub only notes the
+-- error (update page) and tries again WEB_EVERY seconds later.
+local WEB_TIMEOUT = 20
+
+local function webSend(url, key)
+  local okSnap, snap = pcall(webSnapshot)
+  if not okSnap then return false, "cannot collect the data: " .. tostring(snap) end
+  local okJson, body = pcall(textutils.serializeJSON, snap)
+  if not okJson then return false, "cannot make the JSON: " .. tostring(body) end
+  local headers = { ["Content-Type"] = "application/json", ["X-Miner-Key"] = key }
+  local okReq, started, err = pcall(http.request, { url = url, body = body, headers = headers, method = "POST", timeout = WEB_TIMEOUT })
+  if not okReq then return false, tostring(started) end
+  if started == false then return false, tostring(err) end
+  local timer = os.startTimer(WEB_TIMEOUT + 5)
+  while true do
+    local ev, a, b, c = os.pullEvent()
+    if ev == "http_success" and a == url then
+      pcall(b.close)
+      return true
+    elseif ev == "http_failure" and a == url then
+      local code = c and c.getResponseCode and c.getResponseCode()
+      if c then pcall(c.close) end
+      if code == 403 then return false, "the web app refused the key (403)" end
+      return false, code and ("the web app answered " .. code) or tostring(b or "no answer")
+    elseif ev == "timer" and a == timer then
+      return false, "no answer from the web app"
+    end
+  end
+end
+
+local function webLoop()
+  sleep(10) -- first the turtles report
+  while true do
+    local okCfg, url, key = pcall(webConfig)
+    if not okCfg then url = nil end
+    webInfo.url = url
+    if url and http then
+      local okSend, sent, err = pcall(webSend, url, key)
+      if okSend and sent then
+        webInfo.ok, webInfo.error = os.epoch("utc"), nil
+      else
+        webInfo.error = okSend and err or tostring(sent)
+      end
+    elseif url then
+      webInfo.error = "HTTP is switched off on this server"
+    end
+    sleep(WEB_EVERY)
+  end
+end
+
+local ok, err = pcall(parallel.waitForAny, mainLoop, updateLoop, gpsLoop, webLoop)
 if not ok and err ~= "Terminated" and U then
   -- shortly after an update: start once more, after a second crash go back
   local action = U.afterCrash("minerhub", err)

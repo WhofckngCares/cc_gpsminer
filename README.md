@@ -177,6 +177,56 @@ list on minerhub or `[J]unk` on the turtle); those come on top. An empty
 file means no shared junk; without the file every turtle uses its own list
 as before. This costs one more GitHub request per check.
 
+## Progress web page (optional)
+
+The hub can send its data to a small web app, which shows the progress in
+a browser: chunk map, time left, fuel, every turtle, the courier and the
+chunk keeper. The folder `web/` is the app (React with Vite, plus a Node
+server without extra packages, in one Docker container).
+
+Mining never depends on it. If the web app is down, slow or refuses the
+data, the hub writes the reason on its update page ("Web page: sending
+failed: ...") and tries again 2 minutes later; nothing else changes.
+
+1. **Deploy the app** (homeserver with the `site` command):
+   ```
+   site deploy gpsminer web --port 3000
+   ```
+   In the app's `.env` on the server (see `web/.env.example`):
+   ```
+   MINER_KEY=CHOOSE-A-LONG-SECRET
+   VIEW_PASSWORD=...        # optional: the page asks for it
+   ```
+   Your coordinates are on the page, so set `VIEW_PASSWORD` if others can
+   reach the address. Use it instead of `--auth`: `--auth` puts a password
+   in front of everything, and then the hub's data is refused too. With
+   `VIEW_PASSWORD` the hub only needs its key. The newest data is kept in
+   `/data/status.json`, so it survives updates of the app.
+2. **On the hub** create `/minerhub_web.txt` (`edit minerhub_web.txt`):
+   ```
+   https://gpsminer.apps.example.de/api/status
+   CHOOSE-A-LONG-SECRET
+   ```
+   (your app address, then the same key as `MINER_KEY`). The hub sends a
+   snapshot every 2 minutes; the page loads it every 2 minutes. The update
+   page of the hub shows "Web page: sent ... ago" or why it failed. The file
+   is kept across updates.
+3. **"Domain not permitted" or similar on the hub's update page?**
+   CC:Tweaked refuses local addresses (192.168.x.x, 10.x.x.x, localhost).
+   If the app's address leads to such an address inside your network,
+   allow that one name in `serverconfig/computercraft-server.toml` in the
+   world folder, **above** the `host = "$private"` rule, then restart the
+   Minecraft server:
+   ```
+   [[http.rules]]
+       host = "gpsminer.apps.example.de"
+       action = "allow"
+   ```
+
+Run it locally: `cd web`, `npm install`, `npm run build`, then
+`MINER_KEY=test DATA_DIR=./data npm start` (port 3000). For working on the
+page, `npm run dev` runs Vite and forwards `/api` to port 3000.
+
 ## Old areas
 
 On the hub: [Areas] → the area → **[Forget area]** (press twice). The hub

@@ -1,10 +1,9 @@
 return {
-  version = 12,
+  version = 13,
   files = { "gpsminer.lua", "minerhub.lua", "chunkkeeper.lua", "fuelcourier.lua", "minerupdate.lua" },
   -- shown on minerhub ([vN] -> update page): what is new in this version
   notes = {
-    "Fix: the fuel courier keeps its depot chunk (and the central chest's chunk) loaded, also while it waits; it used to stop at the depot when no player was near.",
-    "[Forget area] now sticks: other hubs forget the area too, and it does not come back when a turtle or hub sends it again.",
-    "Turtles only offer unfinished, not forgotten areas to join.",
+    "Progress web page: the hub can send its data every 2 minutes to the web app in web/ (chunk map, time left, fuel, all turtles). Set up: /minerhub_web.txt, see the README.",
+    "If the web app is down, the hub keeps working and shows why sending failed on the update page.",
   },
 }
